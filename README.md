@@ -275,6 +275,44 @@ Tune XProf capture via environment variables or CLI flags (`--xprof` / `--no-xpr
 
 ## Current Experiment Workflow
 
+### Small two-GPU CUDA experiment
+
+`run_cuda_micro.py` runs two independent single-GPU training arms from the same
+distilled head: map loss only, and map loss plus extractor CLS-feature matching.
+The selector backbone and extractor remain frozen. Defaults are 128 sampled
+training images, 100 initial distillation steps, 200 steps per arm, batch size 4,
+and coverage evaluation on 100 ADE20K validation images at k=16/72/128/136.
+This is an object-coverage diagnostic, not a downstream accuracy benchmark.
+
+```bash
+# Install CUDA dependencies and fetch the checkpoint, Imagenette, and ADE20K.
+BACKEND=cuda bash experiment_env.sh prepare
+
+# Inspect commands without starting GPU work.
+.venv/bin/python run_cuda_micro.py \
+  --train-glob "$PWD/Open-TokenLearner/data/imagenette2-320/train/*/*.JPEG" \
+  --dry-run
+
+# Run on two available BF16-capable GPUs (default IDs 0 and 1).
+.venv/bin/python run_cuda_micro.py \
+  --train-glob "$PWD/Open-TokenLearner/data/imagenette2-320/train/*/*.JPEG"
+```
+
+Use `--gpus`, `--seed`, `--batch-size`, `--steps`, `--distill-steps`,
+`--n-images`, `--eval-images`, and `--out` to customize the run. The output
+directory must be new. Outputs default to gitignored `personal/cuda_micro/`
+and include three heads, logs, an input/configuration manifest, and `coverage.csv`.
+W&B logging is forced offline; nothing is automatically uploaded.
+
+`run_midtown_micro.sh` is an optional, host-specific systemd wrapper. On
+`midtown`, it temporarily stops the user service `qwen38-server.service` if
+active, launches the experiment with a 30-minute limit, and restarts that
+service on exit, including failure. An initially stopped service stays stopped.
+Invoke it with `bash run_midtown_micro.sh` and the same arguments as the Python
+runner. Help and dry-run do not stop the service. After a real run, confirm the
+inference endpoint is ready; restarting the service can precede model readiness
+by several minutes.
+
 Use the Makefile from the top-level `softwhere` directory:
 
 ```bash

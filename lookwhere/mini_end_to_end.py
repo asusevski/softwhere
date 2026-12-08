@@ -28,6 +28,7 @@ from device_utils import (
     maybe_compile,
     resolve_device,
     save_checkpoint_cpu,
+    seed_all,
 )
 from modeling import LookWhereDownstream
 from softwhere_experiment_utils import (
@@ -59,6 +60,7 @@ WANDB_LOG_ARTIFACT = (
 
 def parse_args():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--checkpoint", default="lookwhere_dinov2.pt")
     parser.add_argument("--variant", choices=["v10", "v11"], default="v10")
     parser.add_argument("--num-tokens", type=int, default=4)
@@ -260,6 +262,8 @@ def train_step(args, teacher, student, images, k):
 def main():
     args = parse_args()
     device = resolve_device()
+    if args.seed is not None:
+        seed_all(args.seed, device)
     grid = DEFAULT_HIGH_RES // 14
     k = int(args.k_ratio * grid * grid)
     out = default_output_path(args)
