@@ -1,5 +1,6 @@
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -71,3 +72,30 @@ def test_single_cpu_eval_writes_results_once(monkeypatch, tmp_path, control):
         assert row["correct"] == row["queries"] == 7
     with pytest.raises(FileExistsError):
         te.run_eval(args, ctx)
+
+
+@pytest.mark.parametrize("backend, fails, cleanup_calls", [
+    ("tpu_dist", False, 0),
+    ("tpu_dist", True, 1),
+    ("gloo", False, 1),
+    ("gloo", True, 1),
+    (None, False, 1),
+])
+def test_cli_defers_cleanup_only_after_tpu_success(monkeypatch, backend, fails, cleanup_calls):
+    ctx = SimpleNamespace(backend=backend)
+    args = object()
+    evaluate = Mock(side_effect=RuntimeError("evaluation failed") if fails else None)
+    cleanup = Mock()
+    monkeypatch.setattr(te, "init_distributed", lambda: ctx)
+    monkeypatch.setattr(te, "parse_args", lambda: args)
+    monkeypatch.setattr(te, "run_eval", evaluate)
+    monkeypatch.setattr(te, "cleanup_distributed", cleanup)
+
+    if fails:
+        with pytest.raises(RuntimeError, match="evaluation failed"):
+            te._run_cli()
+    else:
+        te._run_cli()
+
+    evaluate.assert_called_once_with(args, ctx)
+    assert cleanup.call_count == cleanup_calls

@@ -179,9 +179,18 @@ def run_eval(args, ctx):
     finish_distributed_run(ctx)
 
 
-if __name__ == "__main__":
+def _run_cli():
     context = init_distributed()
+    defer_cleanup = False
     try:
         run_eval(parse_args(), context)
+        # TorchTPU's exit hook needs the process group for its final barrier.
+        # Only defer cleanup when all evaluation and logging completed normally.
+        defer_cleanup = context.backend == "tpu_dist"
     finally:
-        cleanup_distributed()
+        if not defer_cleanup:
+            cleanup_distributed()
+
+
+if __name__ == "__main__":
+    _run_cli()
