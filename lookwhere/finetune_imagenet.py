@@ -30,6 +30,7 @@ from wandb_xprof import (
     StepPerfTracker,
     XProfCapture,
     init_wandb_run,
+    finish_distributed_run,
     is_wandb_active,
     log_checkpoint_artifact,
 )
@@ -330,8 +331,7 @@ def main():
         model = maybe_compile(model, dist_ctx.device, enable=args.compile)
         log_file = args.log_file or default_log
         train(dist_ctx, model, args, log_file)
-        if dist_ctx.enabled:
-            torch.distributed.barrier()  # keep workers alive during rank-zero uploads
+        finish_distributed_run(dist_ctx)
     finally:
         cleanup_distributed()
 

@@ -47,6 +47,7 @@ from wandb_xprof import (
     StepPerfTracker,
     XProfCapture,
     init_wandb_run,
+    finish_distributed_run,
     is_wandb_active,
     log_checkpoint_artifact as _log_checkpoint_artifact,
 )
@@ -336,9 +337,7 @@ def main():
     ctx = init_distributed()
     try:
         train(args, ctx)
-        if ctx.enabled:
-            # An early worker exit can abort libtpu while rank zero uploads artifacts.
-            torch.distributed.barrier()
+        finish_distributed_run(ctx)
     finally:
         cleanup_distributed()
 

@@ -74,6 +74,17 @@ def resolve_wandb_mode(explicit_mode: str | None = None) -> str:
     return "offline"
 
 
+def finish_distributed_run(ctx: Any) -> None:
+    if _SW is not None:
+        return _SW.finish_distributed_run(ctx)
+    if ctx.enabled:
+        if ctx.is_main:
+            wandb.teardown()
+        torch.distributed.barrier()
+        if ctx.device.type != "cpu":
+            torch.accelerator.synchronize()
+
+
 def is_wandb_active(run: Any) -> bool:
     if _SW is not None:
         return _SW.is_wandb_active(run)

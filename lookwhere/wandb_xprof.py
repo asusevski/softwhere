@@ -42,7 +42,7 @@ import numpy as np
 import torch
 import wandb
 
-from device_utils import get_amp_dtype, synchronize
+from device_utils import DistributedContext, get_amp_dtype, synchronize
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _BYTES_PER_GIB = 1024.0**3
@@ -218,6 +218,17 @@ def _parse_tags(extra_tags: list[str] | tuple[str, ...] | None = None) -> list[s
             if t and t not in tags:
                 tags.append(str(t))
     return tags
+
+
+def finish_distributed_run(ctx: DistributedContext) -> None:
+    """Finish the logging service before any TPU process leaves its slice."""
+    if not ctx.enabled:
+        return
+    if ctx.is_main:
+        # Closing a run alone leaves the W&B service teardown until atexit.
+        wandb.teardown()
+    torch.distributed.barrier()
+    synchronize(ctx.device)
 
 
 def is_wandb_active(run: Any) -> bool:

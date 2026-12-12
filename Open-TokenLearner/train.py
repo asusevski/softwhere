@@ -43,6 +43,7 @@ from tokenlearner.device import (
     seed_all,
 )
 from tokenlearner.xprof_wandb import (
+    finish_distributed_run,
     is_wandb_active,
     make_step_tracker,
     make_wandb_settings,
@@ -489,8 +490,7 @@ def main() -> None:
                 )
                 art.add_file(str(out_dir / "last.pt"))
                 run.log_artifact(art, aliases=["latest"])
-        if dist_ctx.enabled:
-            torch.distributed.barrier()  # rank zero may still be writing the checkpoint
+        finish_distributed_run(dist_ctx)
     finally:
         cleanup_distributed()
 
