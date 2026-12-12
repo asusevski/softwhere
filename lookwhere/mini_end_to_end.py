@@ -28,6 +28,7 @@ from device_utils import (
     maybe_compile,
     resolve_device,
     save_checkpoint_cpu,
+    seed_all,
 )
 from modeling import LookWhereDownstream
 from softwhere_experiment_utils import (
@@ -65,6 +66,7 @@ def parse_args():
     parser.add_argument("--tl-agg", choices=["max", "mean", "logsumexp"], default="max")
     parser.add_argument("--tl-sr-mode", choices=["none", "conv"], default="conv")
     parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--n-images", type=int, default=512)
     parser.add_argument("--image-glob", default=None)
@@ -260,6 +262,8 @@ def train_step(args, teacher, student, images, k):
 def main():
     args = parse_args()
     device = resolve_device()
+    if args.seed is not None:
+        seed_all(args.seed, device)
     grid = DEFAULT_HIGH_RES // 14
     k = int(args.k_ratio * grid * grid)
     out = default_output_path(args)
@@ -297,7 +301,7 @@ def main():
         }
         with XProfCapture(device=device, run_name=run_label, total_steps=args.steps, enabled=args.xprof) as xprof:
             for step in range(args.steps):
-                tracker.start_step()
+                tracker.start_step(measure_from=xprof.end_step_exclusive)
                 with xprof.step_context(step, label="mini_e2e_step"):
                     idx = torch.randint(0, len(paths), (args.batch_size,))
                     batch_paths = [paths[i] for i in idx.tolist()]

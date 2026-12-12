@@ -4,6 +4,7 @@ The scripts in this folder are intentionally small entry points. This module
 keeps their data paths, map extraction, coverage metric, and selection policies
 consistent.
 """
+import argparse
 import glob
 import math
 import os
@@ -60,6 +61,56 @@ def collect_image_paths(image_glob=None, n_images=128, include_ice_cream=False):
 def load_batch(paths, transform, device):
     images = [transform(Image.open(p).convert("RGB")) for p in paths]
     return torch.stack(images).to(device)
+
+
+def add_eval_batch_size(parser):
+    def positive_size(value):
+        size = int(value)
+        if size < 1:
+            raise argparse.ArgumentTypeError("eval batch size must be positive")
+        return size
+
+    parser.add_argument("--eval-batch-size", type=positive_size,
+                        default=os.getenv("ADE_BATCH_SIZE", "1"),
+                        help="eligible images per selector call (default: ADE_BATCH_SIZE or 1)")
+
+
+def ade_examples(paths, args):
+    """Filter after limiting to the requested validation prefix, before batching."""
+    examples = []
+    mask_dir = Path(args.ade_root) / "annotations/validation"
+    for path in paths:
+        with Image.open(mask_dir / Path(path).with_suffix(".png").name) as mask:
+            labels = mask_to_patch_labels(mask)
+        comps = connected_components(labels, args.min_obj_patches, args.max_obj_patches)
+        if len(comps) >= args.min_objects:
+            examples.append((path, comps))
+    return examples
+
+
+@torch.no_grad()
+def ade_predictions(examples, batch_size, device, teacher, students, tracker, xprof, label):
+    """Run selectors once per batch. Copy maps to CPU once for all policy/budget loops."""
+    transform = image_transform()
+    grid = DEFAULT_HIGH_RES // PATCH_SIZE
+    for step, start in enumerate(range(0, len(examples), batch_size)):
+        batch = examples[start:start + batch_size]
+        tracker.start_step()
+        with xprof.step_context(step, label=label):
+            x = load_batch([path for path, _ in batch], transform, device)
+            lw = teacher.selector(x)["selector_map"]
+            predictions = {}
+            for name, model in students.items():
+                scores = model.selector(x)["selector_map"]
+                maps = foveal_maps_at_grid(model.selector.head, grid)
+                predictions[name] = (scores, maps)
+            lw = lw.cpu()
+            predictions = {name: (scores.cpu(), maps.cpu())
+                           for name, (scores, maps) in predictions.items()}
+        tracker.end_step(step, len(batch))
+        for i, (_, comps) in enumerate(batch):
+            yield comps, lw[i], {name: (scores[i], maps[i])
+                                 for name, (scores, maps) in predictions.items()}
 
 
 def topk_mask(scores, k):
