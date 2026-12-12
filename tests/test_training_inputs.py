@@ -40,3 +40,15 @@ def test_validation_excludes_distributed_padding(monkeypatch):
 
     monkeypatch.setattr(otl, "all_reduce_sum", reduce_counts)
     assert otl.evaluate(torch.nn.Identity(), loader, torch.device("cpu")) == pytest.approx(2 / 3)
+
+
+def test_layer_norm_matches_torch_and_preserves_checkpoint_keys():
+    from tokenlearner.modules import LayerNorm
+
+    reference = torch.nn.LayerNorm(8)
+    norm = LayerNorm(8)
+    norm.load_state_dict(reference.state_dict(), strict=True)
+    x = torch.randn(2, 4, 8, requires_grad=True)
+    torch.testing.assert_close(norm(x), reference(x))
+    norm(x).square().mean().backward()
+    assert torch.isfinite(x.grad).all()

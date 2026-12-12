@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 
 from .encoder import EncoderMod, EncoderModFuser
+from .modules import LayerNorm
 
 
 class PatchEmbed(nn.Module):
@@ -192,7 +193,7 @@ class TokenLearnerViT(nn.Module):
             drop_path_rate=drop_path_rate,
         )
 
-        self.norm = nn.LayerNorm(embed_dim)
+        self.norm = LayerNorm(embed_dim)
 
         # Optional pre-logits projection + tanh (matches the Scenic reference's
         # representation_size head). If None, classify straight off the pooled

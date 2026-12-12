@@ -21,6 +21,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+class LayerNorm(nn.LayerNorm):
+    """Keep TPU LayerNorm inputs compatible with the affine parameters."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # TokenLearner's autocast einsum can return BF16 to an FP32 residual
+        # stream. Mixed operands fail to lower to stablehlo.multiply on TPU.
+        if x.device.type == "tpu" and self.weight is not None:
+            x = x.to(self.weight.dtype)
+        return super().forward(x)
+
+
 def _to_bhwc(x: torch.Tensor) -> torch.Tensor:
     """Accept ``[B, H, W, C]`` or square ``[B, H*W, C]``; return ``[B, H, W, C]``."""
     if x.dim() == 4:
@@ -67,7 +78,7 @@ class TokenLearner(nn.Module):
         self.num_tokens = num_tokens
         self.use_sum_pooling = use_sum_pooling
 
-        self.norm = nn.LayerNorm(in_channels)
+        self.norm = LayerNorm(in_channels)
         self.convs = nn.ModuleList(
             [
                 nn.Conv2d(in_channels, num_tokens, kernel_size=3, padding=1, bias=False),
@@ -116,7 +127,7 @@ class TokenLearnerV11(nn.Module):
         self.in_channels = in_channels
         self.num_tokens = num_tokens
 
-        self.norm = nn.LayerNorm(in_channels)
+        self.norm = LayerNorm(in_channels)
         self.fc1 = nn.Linear(in_channels, bottleneck_dim)
         self.fc2 = nn.Linear(bottleneck_dim, num_tokens)
         self.drop = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
@@ -170,8 +181,8 @@ class TokenFuser(nn.Module):
         self.use_normalization = use_normalization
 
         if use_normalization:
-            self.norm_in = nn.LayerNorm(in_channels)
-            self.norm_mid = nn.LayerNorm(in_channels)
+            self.norm_in = LayerNorm(in_channels)
+            self.norm_mid = LayerNorm(in_channels)
         else:
             self.norm_in = nn.Identity()
             self.norm_mid = nn.Identity()
@@ -183,7 +194,7 @@ class TokenFuser(nn.Module):
         nn.init.zeros_(self.token_mix.bias)
 
         # Mask MLP from original features to per-position token weights.
-        self.norm_mask = nn.LayerNorm(in_channels)
+        self.norm_mask = LayerNorm(in_channels)
         self.mask_fc1 = nn.Linear(in_channels, bottleneck_dim)
         self.mask_fc2 = nn.Linear(bottleneck_dim, num_tokens)
 
