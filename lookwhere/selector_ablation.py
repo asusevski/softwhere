@@ -18,6 +18,11 @@ from ablation_scoring import score_shards
 from ablation_stats import ARMS, BOOTSTRAP_DRAWS, MARGIN_PP, SEEDS, analyze
 from device_utils import cleanup_distributed, get_amp_dtype, init_distributed, seed_all
 from softwhere_experiment_utils import default_ade_root
+from swap_audit import audit_selections
+from swap_data import pair_order, pair_shard_indices
+from swap_features import SwapFeatures
+from swap_report import log_swap
+from swap_stats import analyze as analyze_swap
 from transfer_eval import HERE, fingerprint, shard_indices
 from wandb_xprof import (
     StepPerfTracker, XProfCapture, finish_distributed_run, init_wandb_run, is_wandb_active,
@@ -30,6 +35,8 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="New shared output directory")
     parser.add_argument("--budget", type=int, choices=(16, 72, 128), default=72)
+    parser.add_argument("--patch-swap", action="store_true",
+                        help="Test own, exchanged and fixed-grid patch IDs at k=72 with FP32 selectors")
     parser.add_argument("--ade-root", type=Path, default=default_ade_root())
     parser.add_argument("--checkpoint", type=Path, default=HERE / "lookwhere_dinov2.pt")
     parser.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
@@ -49,6 +56,10 @@ def parse_args(argv=None):
         parser.error("The 20-neighbor vote requires at least two reference images")
     if args.score_threads is not None and args.score_threads < 1:
         parser.error("--score-threads must be positive")
+    if args.patch_swap:
+        if args.budget != 72 or args.batch_size % 2 or args.holdout % 2 or (args.bank_limit or 0) % 2:
+            parser.error("--patch-swap requires budget 72 and even batch, holdout and bank sizes")
+        args.replay = False
     return args
 
 
@@ -72,9 +83,15 @@ def prepare(args, ctx):
     if args.bank_limit:
         manifest["train"] = manifest["train"][:args.bank_limit]
     data = AblationDataset(args.ade_root, manifest, seed=SEED)
-    sampler = shard_indices(len(data), args.batch_size, ctx.rank, ctx.world_size)
+    if args.patch_swap:
+        sampler = pair_shard_indices(data.train_count, args.holdout, args.batch_size,
+                                     ctx.rank, ctx.world_size)
+        policies = 3
+    else:
+        sampler = shard_indices(len(data), args.batch_size, ctx.rank, ctx.world_size)
+        policies = len(ARMS) * (2 if args.replay else 1)
     # Shards store float32, ten queried patch features per image and policy.
-    size = len(sampler) * ctx.world_size * 10 * 768 * 4 * len(ARMS) * (2 if args.replay else 1)
+    size = len(sampler) * ctx.world_size * 10 * 768 * 4 * policies
     if shutil.disk_usage(args.output).free < size + 256 * 1024**2:
         raise OSError(f"Need {size / 1024**3:.2f} GiB for features plus working space")
     loader = DataLoader(data, sampler=sampler, batch_size=args.batch_size, num_workers=args.workers,
@@ -101,16 +118,21 @@ def selection_counts(selections, ties, valid, budget):
 @torch.no_grad()
 def extract(args, ctx, model, loader, tracker, profile):
     chunks = defaultdict(list)
+    patch_ids = []
     counts = Counter()
     valid = max(0, len(loader.dataset) - ctx.rank * len(loader.sampler))
     with profile:
         for step, (images, labels, positions) in enumerate(loader):
             tracker.start_step()
             with profile.step_context(step, label="ablation_features"):
-                values, selected, ties = model(images.to(ctx.device), positions.clamp_min(0),
-                                                args.budget, replay=args.replay)
                 take = min(valid, len(images))
-                counts.update(selection_counts(selected, ties, take, args.budget))
+                inputs = images.to(ctx.device), positions.clamp_min(0)
+                if args.patch_swap:
+                    values, selected = model(*inputs)
+                    patch_ids.append(torch.stack([selected[k][:take] for k in "OSG"], dim=1))
+                else:
+                    values, selected, ties = model(*inputs, args.budget, replay=args.replay)
+                    counts.update(selection_counts(selected, ties, take, args.budget))
                 valid -= take
                 for key, features in values.items():
                     chunks[key].append(features)
@@ -119,16 +141,23 @@ def extract(args, ctx, model, loader, tracker, profile):
             if ctx.is_main and step % 25 == 0:
                 print(f"Extraction {step + 1}/{len(loader)}", flush=True)
     features = {name: torch.cat(parts) for name, parts in chunks.items()}
+    if args.patch_swap:
+        torch.save(torch.cat(patch_ids), args.output / f"ids-{ctx.rank}.pt")
     return features, counts
 
 
-def summarize(parts, config):
+def summarize(parts, config, *, overlap_pct=None):
     all_scores, totals = {}, Counter()
     for part in parts:
         if all_scores.keys() & part["scores"].keys():
             raise ValueError("A policy was scored more than once")
         all_scores.update(part["scores"])
         totals.update(part["selection"])
+    if overlap_pct is not None:
+        result = analyze_swap(all_scores, seed=SEED)
+        result["metrics"] = {arm: row["metrics"] for arm, row in all_scores.items()}
+        result["overlap_pct"] = overlap_pct
+        return result, all_scores
     expected = {f"{mode}/{arm}" for mode in config["selectors"] for arm in ARMS}
     if set(all_scores) != expected or not expected <= totals.keys():
         raise ValueError("Incomplete selector ablation")
@@ -159,7 +188,7 @@ def run_ablation(args, ctx):
     primary = args.budget == 72 and args.holdout == 2000 and not args.bank_limit
     config = {
         "budget": args.budget, "primary_budget": primary, "seed": SEED,
-        "head_seeds": list(SEEDS), "manifest_sha256": digest, "images": len(data),
+        "manifest_sha256": digest, "images": len(data),
         "train_count": data.train_count, "holdout": args.holdout, "bank_limit": args.bank_limit,
         "batch_per_chip": args.batch_size, "workers": args.workers, "world_size": ctx.world_size,
         "score_threads": args.score_threads or torch.get_num_threads(),
@@ -167,16 +196,26 @@ def run_ablation(args, ctx):
         "checkpoint": args.checkpoint.name, "head": args.head.name,
         "selectors": ["fp32", "bf16"] if args.replay else ["fp32"],
         "extractor_autocast": str(get_amp_dtype(ctx.device)), "neighbors": 20,
-        "bootstrap_draws": BOOTSTRAP_DRAWS, "interval_pct": 99.375, "margin_pp": MARGIN_PP,
+        "bootstrap_draws": BOOTSTRAP_DRAWS, "margin_pp": MARGIN_PP,
     }
+    order = None
+    if args.patch_swap:
+        order = pair_order(data.train_count, args.holdout)
+        config.update(interval_pct=95, primary_contrast="OO-SS", grid=[8, 9], nms_distance=2,
+                      swap_rule="within-split half rotation", bootstrap_unit="reciprocal query pair")
+        model_type, log_results, job = SwapFeatures, log_swap, "patch-swap"
+    else:
+        config.update(interval_pct=99.375, head_seeds=list(SEEDS))
+        model_type, log_results, job = AblationFeatures, log_ablation, "selector-ablation"
     if ctx.is_main:
         config.update(checkpoint_sha256=fingerprint(args.checkpoint), head_sha256=fingerprint(args.head))
         print(json.dumps(config), flush=True)
-    model = AblationFeatures(args.checkpoint, args.head, ctx.device).eval()
-    name = f"ade-selector-k{args.budget}-{args.output.name}"
+    model = model_type(args.checkpoint, args.head, ctx.device).eval()
+    prefix = "swap" if args.patch_swap else "selector"
+    name = f"ade-{prefix}-k{args.budget}-{args.output.name}"
     paths = [args.output / f"features-{i}.pt" for i in range(ctx.world_size)]
     parts = [args.output / f"counts-{i}.json" for i in range(ctx.world_size)]
-    with init_wandb_run(name=name, job_type="selector-ablation", config=config, device=ctx.device,
+    with init_wandb_run(name=name, job_type=job, config=config, device=ctx.device,
                         enabled=ctx.is_main, tags=["ade", "vit-b", f"k{args.budget}"]) as run:
         tracker = StepPerfTracker(device=ctx.device)
         profile = XProfCapture(ctx.device, name, len(loader),
@@ -195,13 +234,19 @@ def run_ablation(args, ctx):
         if ctx.is_main:
             print("Extraction complete. Scoring against the full reference bank.", flush=True)
         scores = score_shards(paths, rank=ctx.rank, world_size=ctx.world_size,
-                              images=len(data), train_count=data.train_count)
+                              images=len(data), train_count=data.train_count, swap_order=order)
         write_json(parts[ctx.rank], {"scores": scores, "selection": counts})
         if ctx.enabled:
             dist.barrier()
         if ctx.is_main:
             elapsed = time.perf_counter() - scoring_start
-            results, per_image = summarize([json.loads(p.read_text()) for p in parts], config)
+            overlap = None
+            if args.patch_swap:
+                id_paths = [args.output / f"ids-{i}.pt" for i in range(ctx.world_size)]
+                overlap = audit_selections(id_paths, order, data.train_count, args.output)
+                paths.extend(id_paths)
+            results, per_image = summarize([json.loads(p.read_text()) for p in parts], config,
+                                           overlap_pct=overlap)
             report = {"config": config, "results": results, "scoring_seconds": elapsed,
                       "extraction_seconds": scoring_start - start,
                       "wandb_url": run.url if is_wandb_active(run) else None}
@@ -209,8 +254,8 @@ def run_ablation(args, ctx):
             write_json(args.output / "metrics.json", report)
             for path in paths + parts:
                 path.unlink()
-            print("Primary contrasts", results["fp32"]["contrasts"], flush=True)
-            log_ablation(run, report, args.output)
+            print("Contrasts", results.get("fp32", results)["contrasts"], flush=True)
+            log_results(run, report, args.output)
             profile.log_to_wandb(run, perf_tracker=tracker, title=name)
     finish_distributed_run(ctx)
 
