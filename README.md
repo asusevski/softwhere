@@ -63,6 +63,11 @@ uv sync --frozen --extra cpu
 make test
 ```
 
+[SoftWhere CI](.github/workflows/ci.yml) runs on pull requests and pushes to
+`main`. It checks the lockfile, resolves each hardware extra separately, checks
+syntax, and runs the CPU suite with synthetic inputs. These tests require no
+cloud credentials, live accelerators, or training datasets.
+
 ## Switching Between TPUs and GPUs
 
 SoftWhere is designed around a **single-constant hardware switch** so you can
@@ -249,6 +254,35 @@ and a small local dataset. Set `wandb.project` to your team project.
     --output ../personal/phase3/otl
 )
 ```
+
+#### Resume Open-TokenLearner after interruption
+
+Set `train.checkpoint_steps` in the YAML to a positive number of optimizer
+updates. Omit it to save at epoch boundaries. Rank zero atomically replaces
+`last.pt` on the data disk. Leave room for the previous and new checkpoints.
+After reconnecting to the same data disk, use the original command and add
+`--resume` with the path to that file.
+
+```bash
+(
+  cd Open-TokenLearner
+  ../tpu/run_tpu_dist.sh train.py --config configs/vit_b16_imagenette.yaml \
+    --output ../personal/phase3/otl --resume ../personal/phase3/otl/last.pt
+)
+```
+
+Keep the dataset and class ordering, world size, batch size per rank, gradient
+accumulation, seed and training schedule unchanged. Training starts at the next
+optimizer step. Progress since the last completed save must be repeated. The
+checkpoint includes model, optimizer, scaler, validation metrics, W&B run ID and
+per-rank torch random state where the backend supports it. The sampler skips
+completed indices before image decoding. Resuming an already completed schedule
+exits without starting another run.
+
+Older checkpoints use their global step when present or the next epoch
+otherwise. They lack the new random state, and older single-process runs used a
+different shuffle order. Exact replay is tested on CPU with new checkpoints.
+LookWhere fine-tuning and mini E2E still save final weights only.
 
 ### 4. Live `tpu-top` Monitoring in a Terminal Window
 
