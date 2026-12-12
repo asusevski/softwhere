@@ -531,9 +531,14 @@ SOFTWHERE_BACKEND=cpu WANDB_MODE=disabled uv run --no-sync python lookwhere/tran
     --task ade --limit 8 --budgets 16 --workers 0 --batch-size 2 --output personal/transfer/smoke
 ```
 
+Add `--spacing-control` to include LookWhere with the same distance-2 NMS.
+This isolates the effect of spreading the MLP's picks. The `vs_nms_gain_pp`
+field compares SoftWhere directly with this control. The residual difference
+still includes both the learned head and allocation across four maps.
+
 Choose a fresh output directory for each run. Each rank extracts a contiguous
 shard with fixed-size batches. Rank zero removes tail padding before scoring
-the global feature bank on CPU. Keep about 5 GiB free for temporary ADE shards
+the global feature bank on CPU. Keep about 7 GiB free for temporary ADE shards
 on shared storage plus dataset caches. Results include checkpoint SHA-256 values,
 the seed, counts, scores and W&B URL in `metrics.json`. W&B receives the comparison
 chart, metrics and rank-zero profile when enabled. Profile times cover the paired

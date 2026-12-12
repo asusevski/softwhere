@@ -15,14 +15,19 @@ _GRID = DEFAULT_HIGH_RES // PATCH_SIZE
 
 
 class TransferFeatures(torch.nn.Module):
-    """Share one DINOv2 selector backbone and extractor across both policies.
+    """Share one DINOv2 selector backbone and extractor across all policies.
 
     Supply lookwhere_dinov2.pt and a raw v10 S=4 convolutional head state
-    dict. The caller controls inference mode and autocast.
+    dict. Set spacing_control=True to also return lookwhere_nms_k{k}
+    features using distance-2 NMS on the same single LookWhere MLP map.
+    The caller controls inference mode and autocast.
     """
 
-    def __init__(self, checkpoint: Path, head: Path, device: torch.device):
+    def __init__(
+        self, checkpoint: Path, head: Path, device: torch.device, *, spacing_control: bool = False
+    ):
         super().__init__()
+        self.spacing_control = spacing_control
         self.model = LookWhereDownstream(
             pretrained_params_path=str(checkpoint),
             high_res_size=DEFAULT_HIGH_RES,
@@ -56,14 +61,18 @@ class TransferFeatures(torch.nn.Module):
         self.head(selected["patch_tokens"])
         maps = foveal_maps_at_grid(self.head, _GRID).cpu()
         # Stable sorting gives lower flat indices priority on equal scores.
-        order = selected["selector_map"].cpu().argsort(dim=-1, descending=True, stable=True)
+        mlp_scores = selected["selector_map"].cpu()
+        order = mlp_scores.argsort(dim=-1, descending=True, stable=True)
         prefix = selected["prefix_tokens"]
         features = {}
         for k in budgets:
-            policies = (
+            policies = [
                 ("lookwhere", order[:, :k].contiguous()),
                 ("softwhere", select_per_map_nms_batched(maps, k, _GRID, min_dist=2)),
-            )
+            ]
+            if self.spacing_control:
+                spaced = select_per_map_nms_batched(mlp_scores[:, None], k, _GRID, min_dist=2)
+                policies.append(("lookwhere_nms", spaced))
             for name, ids in policies:
                 indices = ids.to(images.device)
                 if positions.shape[1] == 0:

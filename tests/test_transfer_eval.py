@@ -26,7 +26,7 @@ def test_evaluate_global_bank_excludes_padding():
     labels = torch.zeros(6, 10, dtype=torch.long)
     shards = [dict(labels=y, softwhere_k16=x, lookwhere_k16=x)
               for x, y in zip(features.chunk(2), labels.chunk(2))]
-    config = dict(images=5, task="ade", train_count=4, budgets=[16], seed=42)
+    config = dict(images=5, task="ade", train_count=4, budgets=[16], seed=42, spacing_control=False)
     rows = te.evaluate(shards, config)
     for row in rows.values():
         assert row["keys"] == 40 and row["queries"] == 10
@@ -36,7 +36,8 @@ def test_evaluate_global_bank_excludes_padding():
         te.evaluate(shards, config)
 
 
-def test_single_cpu_eval_writes_results_once(monkeypatch, tmp_path):
+@pytest.mark.parametrize("control", [False, True])
+def test_single_cpu_eval_writes_results_once(monkeypatch, tmp_path, control):
     labels = torch.zeros(7, 1000, dtype=torch.bool)
     labels[:, 1] = True
     dataset = TensorDataset(torch.eye(7), labels, torch.empty(7, 0, dtype=torch.long))
@@ -46,23 +47,26 @@ def test_single_cpu_eval_writes_results_once(monkeypatch, tmp_path):
         def forward(self, images, positions, budgets):
             assert not torch.is_grad_enabled()
             assert positions.shape == (4, 0)
-            return {f"{m}_k{k}": images for k in budgets for m in ("lookwhere", "softwhere")}
+            methods = ["lookwhere", "softwhere"] + (["lookwhere_nms"] if control else [])
+            return {f"{m}_k{k}": images for k in budgets for m in methods}
 
     monkeypatch.setattr(te, "TransferDataset", lambda *a, **kw: dataset)
-    monkeypatch.setattr(te, "TransferFeatures", lambda *a: FakeModel())
+    monkeypatch.setattr(te, "TransferFeatures", lambda *a, **kw: FakeModel())
     monkeypatch.setenv("WANDB_MODE", "disabled")
     monkeypatch.setenv("SOFTWHERE_XPROF_DIR", str(tmp_path / "trace"))
     checkpoint = tmp_path / "weights"
     checkpoint.write_bytes(b"example")
     args = SimpleNamespace(output=tmp_path / "eval", task="hr", seed=1, batch_size=4, workers=0,
                            limit=7, budgets=[16, 72], head=checkpoint, checkpoint=checkpoint,
-                           ade_root=None)
+                           ade_root=None, spacing_control=control)
     ctx = init_distributed("cpu")
     te.run_eval(args, ctx)
     report = json.loads((args.output / "metrics.json").read_text())
     assert report["config"]["images"] == 7 and report["config"]["limit"] == 7
     assert report["wandb_url"] is None
-    assert len(report["results"]) == 4
+    assert len(report["results"]) == (6 if control else 4)
+    if control:
+        assert report["results"]["softwhere_k16"]["vs_nms_gain_pp"] == 0.
     for row in report["results"].values():
         assert row["correct"] == row["queries"] == 7
     with pytest.raises(FileExistsError):

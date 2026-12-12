@@ -44,9 +44,10 @@ def paired(monkeypatch, tmp_path):
         }, checkpoint)
         reference_head = TokenLearnerSelectorHead(16, sr_mode="conv", sr_ratio=4).eval()
         save_checkpoint_cpu(reference_head.state_dict(), head)
-        model = TransferFeatures(checkpoint, head, torch.device("cpu"))
+        baseline = TransferFeatures(checkpoint, head, torch.device("cpu"))
         images = torch.randn(2, 3, 518, 518)
-    return model, reference_head, images
+        model = TransferFeatures(checkpoint, head, torch.device("cpu"), spacing_control=True)
+    return baseline, model, reference_head, images
 
 
 def _descending(scores):
@@ -75,13 +76,14 @@ def _reference_nms(maps, k):
 @pytest.mark.parametrize("task", ["hr", "ade"])
 @torch.inference_mode()
 def test_paired_features_against_independent_selection_and_dense_extraction(paired, task):
-    model, reference_head, images = paired
+    baseline, model, reference_head, images = paired
     assert all(not module.training for module in model.modules())
     if task == "hr":
         positions = torch.empty(2, 0, dtype=torch.long)
         # Force a tie at every budget boundary for the LookWhere policy.
-        model.model.selector.head.w2.weight.zero_()
-        model.model.selector.head.w2.bias.zero_()
+        for net in (baseline, model):
+            net.model.selector.head.w2.weight.zero_()
+            net.model.selector.head.w2.bias.zero_()
     else:
         positions = torch.tensor([
             [0, 36, 37, 73, 74, 615, 684, 1332, 1368, 0],
@@ -100,13 +102,22 @@ def test_paired_features_against_independent_selection_and_dense_extraction(pair
     actual = model(images, positions, BUDGETS)
     hook.remove()
     assert calls == ["selector", "head"]
-    assert len(ids) == len(actual) == 2 * len(BUDGETS)
+    assert len(ids) == len(actual) == 3 * len(BUDGETS)
+
+    original = baseline(images, positions, BUDGETS)
+    assert set(original) == {f"{name}_k{k}" for k in BUDGETS for name in ("lookwhere", "softwhere")}
+    for key, features in original.items():
+        assert torch.equal(actual[key], features)
 
     for i, k in enumerate(BUDGETS):
-        soft_ids = torch.tensor([_reference_nms(row, k) for row in maps])
-        for j, (method, expected_ids) in enumerate((("lookwhere", look_order[:, :k]),
-                                                   ("softwhere", soft_ids))):
-            assert torch.equal(ids[2 * i + j], expected_ids)
+        policies = (
+            ("lookwhere", look_order[:, :k]),
+            ("softwhere", torch.tensor([_reference_nms(row, k) for row in maps])),
+            ("lookwhere_nms", torch.tensor([_reference_nms(row[None], k)
+                                             for row in selected["selector_map"]])),
+        )
+        for j, (method, expected_ids) in enumerate(policies):
+            assert torch.equal(ids[3 * i + j], expected_ids)
             expected = model.model.extractor(
                 images, selected["prefix_tokens"], expected_ids, return_only_cls=task == "hr",
             )

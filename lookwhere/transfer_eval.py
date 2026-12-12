@@ -34,6 +34,8 @@ def parse_args():
     parser.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
     parser.add_argument("--ade-root", type=Path, default=default_ade_root())
     parser.add_argument("--budgets", nargs="+", type=int, default=[16, 72, 128])
+    parser.add_argument("--spacing-control", action="store_true",
+                        help="Also score LookWhere with the same distance-2 suppression as SoftWhere")
     parser.add_argument("--batch-size", type=int, default=16, help="Per chip")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
@@ -85,18 +87,23 @@ def evaluate(shards, config):
 
     labels = combine("labels")
     results = {}
+    methods = ["lookwhere", "softwhere"]
+    if config["spacing_control"]:
+        methods.insert(1, "lookwhere_nms")
     for k in config["budgets"]:
-        counts = {"lookwhere": {}, "softwhere": {}}
-        for method in ("lookwhere", "softwhere"):
+        counts = {method: {} for method in methods}
+        for method in methods:
             key = f"{method}_k{k}"
             features = combine(key)
             results[key] = score_transfer(config["task"], features, labels, config["train_count"],
                                           per_image=counts[method])
             del features
+            if method != "lookwhere":
+                results[key].update(paired_gain(counts["lookwhere"], counts[method], seed=config["seed"]))
+            if method == "softwhere" and config["spacing_control"]:
+                controlled = paired_gain(counts["lookwhere_nms"], counts[method], seed=config["seed"])
+                results[key].update({f"vs_nms_{stat}": value for stat, value in controlled.items()})
             print(key, results[key], flush=True)
-        results[f"softwhere_k{k}"].update(
-            paired_gain(counts["lookwhere"], counts["softwhere"], seed=config["seed"])
-        )
     return results
 
 
@@ -116,14 +123,16 @@ def run_eval(args, ctx):
         "train_count": data.train_count, "batch_per_chip": args.batch_size, "workers": args.workers,
         "budgets": args.budgets, "world_size": ctx.world_size, "architecture": "DINOv2 ViT-B/14",
         "head": args.head.name, "checkpoint": args.checkpoint.name, "resolution": 518,
-        "nms_distance": 2, "foveas": 4, "vote": "uniform cosine, lowest class on ties",
+        "nms_distance": 2, "spacing_control": args.spacing_control, "foveas": 4,
+        "vote": "uniform cosine, lowest class on ties",
         "neighbors": 3 if args.task == "hr" else 20,
     }
     if args.task == "hr":
         config["dataset_revision"] = IMAGENET_REVISION
     if ctx.is_main:
         config.update(checkpoint_sha256=fingerprint(args.checkpoint), head_sha256=fingerprint(args.head))
-    model = TransferFeatures(args.checkpoint, args.head, ctx.device).eval()
+    model = TransferFeatures(args.checkpoint, args.head, ctx.device,
+                             spacing_control=args.spacing_control).eval()
     with init_wandb_run(name=name, job_type="frozen-transfer", config=config, device=ctx.device,
                         enabled=ctx.is_main, tags=[args.task, "vit-b", "smoke" if args.limit else "transfer"]) as run:
         tracker = StepPerfTracker(device=ctx.device)
