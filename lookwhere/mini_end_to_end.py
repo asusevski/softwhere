@@ -336,6 +336,9 @@ def main():
     ctx = init_distributed()
     try:
         train(args, ctx)
+        if ctx.enabled:
+            # An early worker exit can abort libtpu while rank zero uploads artifacts.
+            torch.distributed.barrier()
     finally:
         cleanup_distributed()
 
