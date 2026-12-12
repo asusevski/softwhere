@@ -16,7 +16,7 @@ CONTROL_ARMS = ("O", "G") + tuple(f"{a}{s}" for a in ("J", "R") for s in SEEDS)
 HEAD_ARMS = ("O", "G", "B", "C")
 BOOTSTRAP_DRAWS = ablation_stats.BOOTSTRAP_DRAWS
 MARGIN_PP = ablation_stats.MARGIN_PP
-INTERVAL_PCT = 98.75  # Bonferroni for four contrasts across both runs.
+INTERVAL_PCT = 98.75  # Bonferroni for each family of four contrasts.
 _GRID = 37
 
 
@@ -44,14 +44,19 @@ def analyze(scores: dict, *, seed: int = 42) -> dict:
         for arm in ("B", "G"):
             gains[f"C-{arm}"] = 100 * (hits["C"] - hits[arm]) / queries
 
+    return {"accuracy_pct": accuracy, "contrasts": intervals(gains)}
+
+
+def intervals(gains: dict) -> dict:
+    """Each vector starts with the observed effect, then the bootstrap draws."""
     tail = (100 - INTERVAL_PCT) / 200
-    levels = totals.new_tensor([tail, 1 - tail])
     contrasts = {}
     for key, values in gains.items():
+        levels = values.new_tensor([tail, 1 - tail])
         low, high = torch.quantile(values[1:], levels).tolist()
         contrasts[key] = dict(gain_pp=values[0].item(), low_pp=low, high_pp=high,
                               decision=ablation_stats._decision(low, high))
-    return {"accuracy_pct": accuracy, "contrasts": contrasts}
+    return contrasts
 
 
 @cache

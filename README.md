@@ -762,6 +762,66 @@ The W&B summaries separate full-lattice coverage across bank and query
 images from coverage on valid sampled query positions. XProf measures
 joint extraction, so its timings cannot rank individual policies.
 
+### How does the size of the training set affect accuracy?
+
+The first continuation uses a 512-image subset and samples with replacement.
+For a matched data-size comparison, repeat **both** B and C at 512 and at
+all 9,469 Imagenette training images. Use the same seed, initial weights,
+steps and ADE split. The larger pool includes the smaller one. Leave the
+3,925 Imagenette validation images untouched.
+
+With `--sampling shuffle`, each rank draws every image in its shard once
+before reshuffling. A batch can span two permutations. Across four chips,
+250 steps of 16 images per chip give 16,000 draws per run. Check the actual
+counts in W&B under `final/unique_images` and `final/image_draws`. The
+larger pool requires about 7.1 GiB of pixel cache per chip in device mode.
+
+Run on an existing four-chip host after the patch swap. Choose a fresh
+output directory. The two evaluation directories must be given to the
+comparison command in small-then-full order.
+
+```bash
+set -e
+export SOFTWHERE_BACKEND=tpu OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+export WANDB_GROUP=coverage-size SOFTWHERE_XPROF=1 SOFTWHERE_XPROF_STEPS=5
+digest=$(sha256sum personal/selector/swap72/split.json)
+root=personal/coverage-size
+mkdir "$root"
+for n in 512 9469; do
+    mkdir "$root/$n"
+    for arm in baseline regularized; do
+        weight=0
+        if [[ $arm == regularized ]]; then weight=1; fi
+        ./tpu/run_tpu_dist.sh lookwhere/mini_end_to_end.py \
+          --checkpoint lookwhere/lookwhere_dinov2.pt \
+          --init-head lookwhere/softwhere_head_v10_sr_div0_mini_e2e_cls.pt \
+          --image-glob 'Open-TokenLearner/data/imagenette2-320/train/*/*.JPEG' \
+          --stratified --n-images "$n" --sampling shuffle --seed 42 --budget 72 \
+          --batch-size 16 --steps 250 --input-mode device --lr 3e-5 --verify-sync \
+          --lambda-cls 1 --lambda-map 1 --lambda-pat 0 --lambda-div 0 \
+          --lambda-coverage "$weight" --out "$root/$n/$arm.pt" \
+          --wandb-name "scale-$n-$arm"
+    done
+done
+for n in 512 9469; do
+    ./tpu/run_tpu_dist.sh lookwhere/coverage_eval.py --study heads \
+      --expect-manifest "${digest%% *}" --batch-size 16 --workers 4 --score-threads 8 \
+      --baseline "$root/$n/baseline.pt" --regularized "$root/$n/regularized.pt" \
+      --output "$root/heads-$n"
+done
+uv run --no-sync python lookwhere/coverage_scale.py \
+    "$root/heads-512" "$root/heads-9469" > "$root/comparison.json"
+```
+
+For this exploratory follow-up, use a separate family of four paired
+comparisons with the same 98.75% interval rule. Estimate the effect of
+more images on B and C separately, then compare full-data C with
+full-data B and G. The comparison checks the manifest, reference scores
+and selected positions. Check that the training manifest hash matches
+between B and C at each size. The fixed compute budget gives each
+individual image fewer visits in the larger run. Only one training seed
+is tested, so the intervals describe query sampling uncertainty.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:
