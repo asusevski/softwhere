@@ -18,7 +18,6 @@ import math
 import os
 import random
 import time
-from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +32,7 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
 from tokenlearner import TokenLearnerViT
+from tokenlearner.inputs import NormalizeBatch
 from tokenlearner.checkpoint import (
     TrainingImages,
     TrainingSampler,
@@ -109,8 +109,8 @@ def build_loaders(
         [
             transforms.RandomResizedCrop(img_size),
             transforms.RandomHorizontalFlip(),
-            transforms.ToTensor(),
-            normalize,
+            *([transforms.PILToTensor()] if data_cfg.get("device_normalize")
+              else [transforms.ToTensor(), normalize]),
         ]
     )
     val_tf = transforms.Compose(
@@ -207,7 +207,7 @@ def evaluate(
     valid_count = len(loader.dataset)
     if isinstance(sampler, DistributedSampler):
         valid_count = len(range(sampler.rank, valid_count, sampler.num_replicas))
-    correct = 0
+    correct = torch.zeros((), dtype=torch.int32, device=device)
     total = 0
     for images, targets in loader:
         images = images.to(device, non_blocking=non_blocking)
@@ -215,13 +215,13 @@ def evaluate(
         with amp_autocast(device, enabled=mixed_precision):
             logits = model(images)
         n = min(targets.size(0), valid_count - total)
-        correct += int((logits[:n].argmax(dim=-1) == targets[:n]).sum().item())
+        correct += (logits[:n].argmax(dim=-1) == targets[:n]).sum(dtype=torch.int32)
         total += n
 
     # SPMD-safe reduction across distributed ranks (no-op for single process).
-    stats = torch.tensor([correct, total], dtype=torch.int32, device=device)
-    all_reduce_sum(stats)
-    return float(stats[0].item() / max(1.0, stats[1].item()))
+    stats = torch.stack([correct, correct.new_tensor(total)])
+    hits, seen = all_reduce_sum(stats).cpu().tolist()
+    return hits / max(1, seen)
 
 
 def init_wandb(cfg: dict[str, Any], run_name: str, resume_run_id: str | None) -> wandb.sdk.wandb_run.Run:
@@ -278,6 +278,7 @@ def main() -> None:
         )
 
         train_cfg = cfg["train"]
+        normalize = NormalizeBatch(device) if cfg["data"].get("device_normalize") else None
         wandb_cfg = cfg.get("wandb", {}) or {}
         mixed_precision = bool(train_cfg.get("mixed_precision", True))
         loss_type = train_cfg.get("loss", "sigmoid")
@@ -320,6 +321,11 @@ def main() -> None:
         steps_per_epoch = len(train_loader) // accum_steps
         if steps_per_epoch == 0:
             raise ValueError("training set is too small for one global optimizer step")
+        if "steps_per_epoch" in train_cfg:
+            limit = int(train_cfg["steps_per_epoch"])
+            if not 1 <= limit <= steps_per_epoch:
+                raise ValueError(f"train.steps_per_epoch must be between 1 and {steps_per_epoch}")
+            steps_per_epoch = limit
         total_steps = epochs * steps_per_epoch
         cfg.update(world_size=dist_ctx.world_size, distributed_backend=dist_ctx.backend,
                    global_batch_size=train_cfg["batch_size"] * accum_steps * dist_ctx.world_size,
@@ -394,7 +400,7 @@ def main() -> None:
                     out_dir / "last.pt",
                 )
 
-            tracker = make_step_tracker(device=device, warmup_steps=3, sync_every=max(1, log_freq))
+            tracker = make_step_tracker(device=device, warmup_steps=3, sync_every=0)
             xprof_enabled = False if not dist_ctx.is_main else args.xprof
             xprof_logged = False
             with make_xprof_capture(
@@ -412,32 +418,32 @@ def main() -> None:
                     model.train()
                     t0 = time.time()
                     optimizer.zero_grad(set_to_none=True)
-                    running_loss = 0.0
-                    micro = 0
                     # Only full accumulation groups can produce an optimizer update.
-                    remaining = (steps_per_epoch - skipped) * accum_steps
-                    for images, targets in islice(train_loader, remaining):
-                        if micro % accum_steps == 0:
-                            tracker.start_step()
-                        with xprof.step_context(
-                            global_step - first_step if (epoch == start_epoch and micro % accum_steps == 0) else -1,
-                            label="otl_train_step",
-                        ):
-                            images = images.to(device, non_blocking=non_blocking)
-                            targets = targets.to(device, non_blocking=non_blocking)
+                    batches = iter(train_loader)
+                    for step in range(skipped, steps_per_epoch):
+                        trace_step = global_step - first_step if epoch == start_epoch else -1
+                        if dist_ctx.enabled and trace_step == xprof.end_step_exclusive:
+                            torch.distributed.barrier()
+                        tracker.start_step(measure_from=xprof.end_step_exclusive if epoch == start_epoch else None)
+                        running_loss = 0.0
+                        with xprof.step_context(trace_step, label="otl_train_step"):
+                            for micro in range(accum_steps):
+                                images, targets = next(batches)
+                                images = images.to(device, non_blocking=non_blocking)
+                                targets = targets.to(device, non_blocking=non_blocking)
+                                if normalize is not None:
+                                    images = normalize(images)
 
-                            with amp_autocast(device, enabled=mixed_precision):
-                                logits = model(images)
-                                loss = (
-                                    compute_loss(loss_type, logits, targets, num_classes, label_smoothing)
-                                    / accum_steps
-                                )
-
-                            scaler.scale(loss).backward()
-                            running_loss = running_loss + loss.detach().float()
-                            micro += 1
-                            if micro % accum_steps != 0:
-                                continue
+                                # DDP only needs to reduce the accumulated gradients once per update.
+                                defer = dist_ctx.enabled and micro + 1 < accum_steps
+                                with model.no_sync() if defer else contextlib.nullcontext():
+                                    with amp_autocast(device, enabled=mixed_precision):
+                                        logits = model(images)
+                                        loss = compute_loss(
+                                            loss_type, logits, targets, num_classes, label_smoothing
+                                        ) / accum_steps
+                                    scaler.scale(loss).backward()
+                                running_loss = running_loss + loss.detach().float()
 
                             lr = lr_at_step(
                                 global_step,
@@ -461,7 +467,7 @@ def main() -> None:
                         step_perf = tracker.end_step(
                             global_step,
                             train_cfg["batch_size"] * accum_steps * dist_ctx.world_size,
-                            force_sync=is_log,
+                            force_sync=is_log or step + 1 == steps_per_epoch,
                         )
                         if is_log:
                             mean_loss = all_reduce_sum(running_loss) / dist_ctx.world_size
@@ -469,16 +475,16 @@ def main() -> None:
                                 # XProf logs additional rows. Use a separate optimizer step axis.
                                 wandb.log({"train/loss": mean_loss.item(), "train/lr": lr,
                                            "epoch": epoch, "train/step": global_step, **step_perf})
-                        running_loss = 0.0
                         global_step += 1
 
                         if eval_steps and global_step % eval_steps == 0:
                             acc = evaluate_and_log(global_step, epoch)
                             if dist_ctx.is_main:
                                 print(f"step {global_step:7d}  lr {lr:.2e}  val_top1 {acc:.4f}")
-                        if checkpoint_steps and global_step % checkpoint_steps == 0 and micro < remaining:
+                        if checkpoint_steps and global_step % checkpoint_steps == 0 and step + 1 < steps_per_epoch:
                             save_checkpoint(epoch, global_step)
 
+                    del batches
                     if epoch == start_epoch and dist_ctx.is_main and not xprof_logged:
                         xprof.log_to_wandb(run, perf_tracker=tracker, title=f"{run_name} (epoch {epoch})")
                         xprof_logged = True

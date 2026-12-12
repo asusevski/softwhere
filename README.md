@@ -255,6 +255,37 @@ and a small local dataset. Set `wandb.project` to your team project.
 )
 ```
 
+#### Four-chip classifier benchmarks
+
+On a prepared four-chip v6e VM, run the following from the repository root.
+The runner uses the existing LookWhere checkpoint, the Imagenette training
+tree and the first eight validation JPEGs by filename per class. Each
+configuration starts a fresh four-process job. The runner creates symlinks
+under `personal/benchmarks/` and leaves the source dataset untouched.
+
+```bash
+uv run --no-sync python lookwhere/benchmark_classifiers.py --dry-run
+uv run --no-sync python lookwhere/benchmark_classifiers.py
+# Use the results path printed by the runner.
+uv run --no-sync python lookwhere/benchmark_report.py personal/benchmarks/phase4-<timestamp>
+```
+
+For a smaller sweep, pass `--tasks lookwhere` or `--tasks otl` and
+`--cases 4:0:host 32:4:host 32:4:device`. Each case specifies per-chip batch,
+data workers **per rank**, and where to normalize the training images.
+`device` keeps random cropping and augmentation on the CPU and transfers
+uint8 RGB batches to the accelerator for FP32 normalization. Enable it in
+regular training with LookWhere's `--device-normalize` or Open-TokenLearner's
+`data.device_normalize: true`. Validation preprocessing stays unchanged.
+
+The default is 32 optimizer updates. XProf records updates 4–9 (zero-based)
+on rank zero. Compare `perf/window_imgs_per_sec` in `summary.csv` for updates
+10–31. This rate counts images on all four chips and includes loader waits.
+It excludes startup, trace export, validation and the final checkpoint.
+Throughput runs use `--steps-per-epoch` or `train.steps_per_epoch` to cap the
+schedule. Omit the cap for full training. Larger batches process more images
+in the same number of updates, so these runs cannot establish relative accuracy.
+
 #### Resume Open-TokenLearner after interruption
 
 Set `train.checkpoint_steps` in the YAML to a positive number of optimizer
