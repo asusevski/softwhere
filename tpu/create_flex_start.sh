@@ -4,10 +4,10 @@
 # uninterrupted training runs (up to 7 days / 168h, powered by DWS).
 #
 # Single-host mode (default, 1 x ct6e-standard-4t = 4 chips):
-#   ./tpu/create_flex_start.sh --name softwhere-train-1 --max-run-duration "${HOURS}h"
+#   ./tpu/create_flex_start.sh --name softwhere-train-1
 #
 # Multi-host MIG mode (optional scale-up, e.g. 2x4 = 2 VMs / 8 chips, 4x4 = 4 VMs / 16 chips):
-#   ./tpu/create_flex_start.sh --name softwhere-train-4x4 --multi-host 4x4 --max-run-duration "${HOURS}h"
+#   ./tpu/create_flex_start.sh --name softwhere-train-4x4 --multi-host 4x4
 
 set -euo pipefail
 
@@ -36,8 +36,8 @@ while [[ $# -gt 0 ]]; do
     --machine-type) MACHINE_TYPE="$2"; shift 2 ;;
     --zone) ZONE="$2"; REGION="${ZONE%-*}"; shift 2 ;;
     --max-run-duration)
-      MAX_RUN_DURATION="${2:-}"
-      [[ -n "$MAX_RUN_DURATION" ]] || break
+      [[ -n "${2:-}" ]] || { echo "Missing --max-run-duration value" >&2; exit 2; }
+      MAX_RUN_DURATION="$2"
       shift 2 ;;
     --request-valid-for) REQUEST_VALID_FOR="$2"; shift 2 ;;
     --disk) DISK_NAME="$2"; ATTACH_DISK=1; shift 2 ;;
@@ -47,11 +47,11 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
       cat <<USAGE
-Usage: $0 --max-run-duration DUR [options]
+Usage: $0 [--max-run-duration DUR] [options]
   --name NAME                  Instance or MIG base name (default: $VM_NAME)
   --machine-type TYPE          Machine type (default: ct6e-standard-4t)
   --zone ZONE                  GCP zone (default: $ZONE)
-  --max-run-duration DUR       Required per launch, from 1h to 168h (no default)
+  --max-run-duration DUR       1h to 168h. Prompts in a terminal, required otherwise.
   --request-valid-for DUR      Queue wait window for single-host request (default: 2h)
   --disk NAME                  Hyperdisk to attach in single-host mode (default: $DISK_NAME)
   --no-disk                    Do not attach a separate Hyperdisk
@@ -64,6 +64,11 @@ USAGE
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
+
+if [[ -z "$MAX_RUN_DURATION" && -t 0 ]]; then
+  read -r -p "Maximum runtime for $VM_NAME in whole hours (1-168)? " hours || exit 2
+  MAX_RUN_DURATION="${hours}h"
+fi
 
 if [[ ! "$MAX_RUN_DURATION" =~ ^([1-9][0-9]{0,2})h$ ]] || (( BASH_REMATCH[1] > 168 )); then
   echo "Choose --max-run-duration for this launch (whole hours, 1h to 168h)." >&2
