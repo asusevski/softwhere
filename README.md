@@ -273,6 +273,57 @@ Tune XProf capture via environment variables or CLI flags (`--xprof` / `--no-xpr
 `SOFTWHERE_XPROF=1|0`, `SOFTWHERE_XPROF_START_STEP=15`, `SOFTWHERE_XPROF_STEPS=10`,
 `WANDB_LOG_XPROF_ARTIFACT=1|0`.
 
+## Phase 2 throughput benchmarks
+
+Run these commands in the prepared checkout on one accelerator. The full matrix
+needs the Imagenette validation images, ADE20K, `lookwhere_dinov2.pt` and the
+`div1` and `div0` heads from exp1 and exp4. Keep the W&B key in the ignored
+`.env`. The dry run only prints commands.
+
+```bash
+make benchmark BENCH_ARGS=--dry-run
+make benchmark
+# Repeat just one pair or one evaluation
+make benchmark BENCH_ARGS="--tasks distill --batches 32 --steps 100"
+make benchmark BENCH_ARGS="--tasks nms --eval-batches 1 16 --images 500"
+```
+
+To publish paired dashboard, roofline and latency tables to the same W&B
+group, use the result directory printed by the benchmark. Leave `WANDB_GROUP`
+unchanged. The report pairs each compiled run with its eager baseline and each
+larger evaluation batch with batch 1. It skips missing pairs.
+
+```bash
+uv run --no-sync lookwhere/benchmark_report.py "$RESULT_DIR"  # set RESULT_DIR to the printed path
+```
+
+The default matrix starts 16 separate processes. Results go under
+`personal/benchmarks/phase2-<UTC timestamp>/`, including a row in `summary.csv`
+after each case, per-case JSON, profiles and fresh checkpoints. Earlier heads
+remain intact. Failed cases are recorded and the runner exits nonzero after
+trying the remaining cases. Inspect the W&B group matching the directory name
+(or your explicit `WANDB_GROUP`) for run charts and final losses.
+
+| Workload | Settings | Compare |
+|---|---|---|
+| Distillation and mini E2E CLS | Eager and compiled student selector, batches 8/32/64, seed 0, 75 steps each | `perf/window_imgs_per_sec`, duty cycle, peak HBM and roofline |
+| Policy ablation and NMS | First 500 ADE20K images, batches 1/16, fixed div1 head | `perf/total_wall_s`, eligible count, policy recall and NMS CSV |
+
+Training throughput uses synchronized boundaries after the profile window and
+at the last update. The default trace covers steps 15–24, leaving 50 measured
+updates. Keep the trace end before the last update when overriding XProf settings.
+The window includes input loading in mini E2E. Compare eager and compiled cases
+at the same batch size. Larger batches see more examples in the same number of
+steps, so use the short runs for timing only.
+
+For normal experiments, `make exp2 ADE_BATCH_SIZE=16` or
+`make exp3 ADE_BATCH_SIZE=16` sets the evaluation batch size. The two Python
+scripts also accept `--eval-batch-size` (default 1). The NMS sweep reuses maps
+across all budgets even at batch size 1. Evaluation wall time includes mask
+filtering and CPU scoring. Compare batch sizes in the same revision and check
+recall, since floating point rounding and ties in CPU ranking can change patch
+selection.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:
@@ -386,16 +437,10 @@ classification or segmentation numbers.
 
 ## Current Limitations
 
-- **Multi-chip (`ct6e-standard-4t`) & full online W&B run validation pending:**
-  Single-chip TPU v6e (`ct6e-standard-1t`) execution (`make verify-tpu`,
-  `make test`, live `tpu-top` in split `tmux`, `make exp1`, and native
-  `.xplane.pb` XProf capture + `xprof.convert.raw_to_tool_data` extraction) has
-  been verified on GCP `europe-west4-a`, while the W&B + XProf charting pipeline
-  (`lookwhere/wandb_xprof.py`) has been verified locally via pytest and offline
-  W&B runs; run `make wandb-login && make exp1` on your next TPU VM launch to
-  stream live runs and XProf dashboards to your team workspace, and validate
-  multi-chip `tpu_dist` on `ct6e-standard-4t` with
-  `./tpu/run_tpu_dist.sh tpu/verify_tpu.py`.
+- **Multi-chip validation pending.** [Phase 1 results and all 18 W&B runs](https://github.com/engichang1467/softwhere/pull/2#issuecomment-7444646263)
+  cover single-chip TPU v6e experiments 1–7, online W&B logging and XProf.
+  The next distributed check is `./tpu/run_tpu_dist.sh tpu/verify_tpu.py` on
+  `ct6e-standard-4t`.
 - **Downstream LookWhere harnesses not yet implemented:** The repo currently
   covers diagnostic coverage experiments (`exp1`–`exp7`), `lookwhere/finetune_imagenet.py`,
   and `Open-TokenLearner/train.py`. Full 518×518 ImageNet-1k PyTorch pretraining

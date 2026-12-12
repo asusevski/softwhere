@@ -1,6 +1,7 @@
 """Exercise both Phase 2 entrypoints without downloads or W&B credentials."""
 import csv
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -43,7 +44,7 @@ def test_coverage_batch_parity(module, monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("WANDB_MODE", "disabled")
     monkeypatch.setattr(module, "resolve_device", lambda: torch.device("cpu"))
     monkeypatch.setattr(utils, "load_batch", lambda paths, *_: torch.tensor(
-        [int(utils.Path(p).stem) for p in paths]))
+        [int(Path(p).stem) for p in paths]))
     monkeypatch.setattr(wandb_xprof.StepPerfTracker, "render_chart", lambda *a, **kw: None)
     monkeypatch.setenv("SOFTWHERE_XPROF_DIR", str(tmp_path))
     calls = []
@@ -109,3 +110,32 @@ def test_window_after_trace(monkeypatch):
     monkeypatch.undo()
     assert t.summary()["perf/window_images"] == 6
     assert t.summary()["perf/window_imgs_per_sec"] == 1.5
+
+
+def test_benchmark_report_pairs():
+    from benchmark_report import paired_cases
+
+    cases = ["e2e-eager-b8", "e2e-compiled-b8", "e2e-compiled-b32", "policy-b16", "policy-b1"]
+    rows = {name: name for name in reversed(cases)}
+    assert list(paired_cases(rows)) == [
+        ("policy-b1", "policy-b16", "perf/overall_imgs_per_sec"),
+        ("e2e-eager-b8", "e2e-compiled-b8", "perf/window_imgs_per_sec"),
+    ]
+
+
+def test_benchmark_records_failed_case_and_continues(monkeypatch, tmp_path):
+    monkeypatch.setattr(benchmark, "HERE", tmp_path / "lookwhere")
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--tasks", "policy"])
+
+    def simulate(command, cwd, env):
+        if env["WANDB_NAME"] == "policy-b1":
+            return SimpleNamespace(returncode=1)
+        Path(env["SOFTWHERE_BENCHMARK_RESULT"]).write_text('{"perf/overall_imgs_per_sec": 22.0}')
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(benchmark.subprocess, "run", simulate)
+    with pytest.raises(SystemExit, match="policy-b1"):
+        benchmark.main()
+    with next(tmp_path.rglob("summary.csv")).open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [r["status"] for r in rows] == ["failed", "ok"]
