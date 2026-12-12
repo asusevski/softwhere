@@ -165,6 +165,8 @@ def has_wandb_credentials() -> bool:
 
 def resolve_wandb_mode(explicit_mode: str | None = None) -> str:
     """Choose W&B mode without ever hanging on interactive login prompts."""
+    # Explicit mode (including YAML "online") still needs credentials from .env.
+    load_dotenv_files()
     raw = explicit_mode or os.environ.get("WANDB_MODE")
     if raw and raw.strip():
         return raw.strip().lower()

@@ -459,3 +459,11 @@ def test_open_tokenlearner_xprof_bridge(monkeypatch):
     tracker.start_step()
     rec = tracker.end_step(0, 4)
     assert rec["perf/step_ms"] > 0
+
+
+def test_explicit_online_mode_loads_dotenv(monkeypatch):
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+    monkeypatch.setattr(wandb_xprof, "load_dotenv_files",
+                        lambda: monkeypatch.setenv("WANDB_API_KEY", "test-only"))
+    assert wandb_xprof.resolve_wandb_mode("online") == "online"
+    assert os.environ["WANDB_API_KEY"] == "test-only"

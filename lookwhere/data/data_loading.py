@@ -63,7 +63,10 @@ class ImageNetDataset(Dataset):
         return len(self.dataset)
 
     def __getitem__(self, index):
-        original_image = self.dataset[index]["image"].convert("RGB")
-        label = self.dataset[index]["label"]
-        image = self.transform(original_image)  # outputs a tensor
+        sample = self.dataset[index]
+        if isinstance(sample, tuple):  # torchvision ImageFolder
+            original_image, label = sample
+        else:  # Hugging Face ImageNet
+            original_image, label = sample["image"], sample["label"]
+        image = self.transform(original_image.convert("RGB"))
         return (image, label)

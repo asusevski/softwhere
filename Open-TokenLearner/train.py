@@ -198,6 +198,11 @@ def evaluate(
 ) -> float:
     model.eval()
     non_blocking = device.type == "cuda"
+    # Keep equal forward counts on all ranks but exclude sampler padding.
+    sampler = loader.sampler
+    valid_count = len(loader.dataset)
+    if isinstance(sampler, DistributedSampler):
+        valid_count = len(range(sampler.rank, valid_count, sampler.num_replicas))
     correct = 0
     total = 0
     for images, targets in loader:
@@ -205,11 +210,12 @@ def evaluate(
         targets = targets.to(device, non_blocking=non_blocking)
         with amp_autocast(device, enabled=mixed_precision):
             logits = model(images)
-        correct += int((logits.argmax(dim=-1) == targets).sum().item())
-        total += int(targets.size(0))
+        n = min(targets.size(0), valid_count - total)
+        correct += int((logits[:n].argmax(dim=-1) == targets[:n]).sum().item())
+        total += n
 
     # SPMD-safe reduction across distributed ranks (no-op for single process).
-    stats = torch.tensor([correct, total], dtype=torch.float64, device=device)
+    stats = torch.tensor([correct, total], dtype=torch.int32, device=device)
     all_reduce_sum(stats)
     return float(stats[0].item() / max(1.0, stats[1].item()))
 
@@ -313,7 +319,12 @@ def main() -> None:
 
         epochs = train_cfg["epochs"]
         steps_per_epoch = len(train_loader) // accum_steps
+        if steps_per_epoch == 0:
+            raise ValueError("training set is too small for one global optimizer step")
         total_steps = epochs * steps_per_epoch
+        cfg.update(world_size=dist_ctx.world_size, distributed_backend=dist_ctx.backend,
+                   global_batch_size=train_cfg["batch_size"] * accum_steps * dist_ctx.world_size,
+                   train_images=len(train_loader.dataset), val_images=len(val_loader.dataset))
         if train_cfg.get("warmup_steps") is not None:
             warmup_steps = int(train_cfg["warmup_steps"])
         elif train_cfg.get("warmup_fraction") is not None:
@@ -346,7 +357,7 @@ def main() -> None:
                 last_acc = evaluate(model, val_loader, device, mixed_precision=mixed_precision)
                 model.train()
                 if dist_ctx.is_main and run is not None:
-                    wandb.log({"val/top1": last_acc, "epoch": epoch}, step=step)
+                    wandb.log({"val/top1": last_acc, "epoch": epoch, "train/step": step})
                     if last_acc > best_acc:
                         best_acc = last_acc
                         run.summary["val/best_top1"] = best_acc
@@ -404,7 +415,7 @@ def main() -> None:
                                 )
 
                             scaler.scale(loss).backward()
-                            running_loss += loss.detach().float().item()
+                            running_loss = running_loss + loss.detach().float()
                             micro += 1
                             if micro % accum_steps != 0:
                                 continue
@@ -427,17 +438,18 @@ def main() -> None:
                             scaler.update()
                             optimizer.zero_grad(set_to_none=True)
 
-                        is_log = global_step % log_freq == 0
+                        is_log = log_freq > 0 and global_step % log_freq == 0
                         step_perf = tracker.end_step(
                             global_step,
                             train_cfg["batch_size"] * accum_steps * dist_ctx.world_size,
                             force_sync=is_log,
                         )
-                        if dist_ctx.is_main and is_wandb_active(run) and is_log:
-                            wandb.log(
-                                {"train/loss": running_loss, "train/lr": lr, "epoch": epoch, **step_perf},
-                                step=global_step,
-                            )
+                        if is_log:
+                            mean_loss = all_reduce_sum(running_loss) / dist_ctx.world_size
+                            if dist_ctx.is_main and is_wandb_active(run):
+                                # XProf logs additional rows. Use a separate optimizer step axis.
+                                wandb.log({"train/loss": mean_loss.item(), "train/lr": lr,
+                                           "epoch": epoch, "train/step": global_step, **step_perf})
                         running_loss = 0.0
                         global_step += 1
 
@@ -459,12 +471,14 @@ def main() -> None:
                             f"epoch {epoch:3d}  lr {lr:.2e}  val_top1 {acc:.4f}  time {epoch_time:.1f}s"
                         )
                         if is_wandb_active(run):
-                            wandb.log({"epoch": epoch, "epoch_time_s": epoch_time}, step=global_step)
+                            wandb.log({"epoch": epoch, "epoch_time_s": epoch_time, "train/step": global_step})
                     if not checkpoint_steps:
                         save_checkpoint(epoch, global_step)
 
-            evaluate_and_log(global_step, epochs - 1)
-            save_checkpoint(epochs - 1, global_step)
+            if eval_steps and global_step % eval_steps:
+                evaluate_and_log(global_step, epochs - 1)
+            if checkpoint_steps and global_step % checkpoint_steps:
+                save_checkpoint(epochs - 1, global_step)
             acc = last_acc
 
             if dist_ctx.is_main and run is not None and log_model:
@@ -475,6 +489,8 @@ def main() -> None:
                 )
                 art.add_file(str(out_dir / "last.pt"))
                 run.log_artifact(art, aliases=["latest"])
+        if dist_ctx.enabled:
+            torch.distributed.barrier()  # rank zero may still be writing the checkpoint
     finally:
         cleanup_distributed()
 
