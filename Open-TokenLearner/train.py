@@ -243,7 +243,7 @@ def init_wandb(cfg: dict[str, Any], run_name: str, resume_run_id: str | None) ->
     )
 
 
-def main() -> None:
+def main(*, exit_after_training: bool = False) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--output", default="runs/exp")
@@ -258,6 +258,7 @@ def main() -> None:
     cfg = load_config(args.config)
     dist_ctx = init_distributed(args.device)
     device = dist_ctx.device
+    defer_cleanup = False
 
     try:
         out_dir = Path(args.output)
@@ -513,9 +514,14 @@ def main() -> None:
                 art.add_file(str(out_dir / "last.pt"))
                 run.log_artifact(art, aliases=["latest"])
         finish_distributed_run(dist_ctx)
+        # TorchTPU 0.3 synchronizes workers during runtime shutdown only if
+        # the group is still initialized. Rank zero can otherwise lose peers
+        # while it releases W&B and profiler resources at interpreter exit.
+        defer_cleanup = exit_after_training and dist_ctx.backend == "tpu_dist"
     finally:
-        cleanup_distributed()
+        if not defer_cleanup:
+            cleanup_distributed()
 
 
 if __name__ == "__main__":
-    main()
+    main(exit_after_training=True)

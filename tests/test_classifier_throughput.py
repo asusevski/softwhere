@@ -13,7 +13,7 @@ import yaml
 from PIL import Image
 
 import benchmark_classifiers as bench
-from benchmark_report import paired_cases
+from benchmark_report import completed_cases, paired_cases
 import finetune_imagenet as lw
 from tokenlearner.inputs import NormalizeBatch
 from tokenlearner.checkpoint import capture_rng, restore_rng
@@ -96,6 +96,19 @@ def test_classifier_report_keeps_models_separate():
              "lookwhere-w4-device-b32"]
     pairs = {(a, b) for a, b, _ in paired_cases({case: case for case in cases})}
     assert pairs == {(cases[0], cases[i]) for i in [1, 2, 3]} | {(cases[1], cases[2]), (cases[2], cases[3])}
+
+
+def test_report_uses_successful_retry_and_its_charts(tmp_path):
+    directories = [tmp_path / str(i) for i in range(3)]
+    for i, path in enumerate(directories):
+        path.mkdir()
+        status = "ok" if i else "failed"
+        (path / "summary.csv").write_text(f"case,status,run_id\notl-w4-host-b32,{status},{i}\n")
+    rows, sources = completed_cases(directories[:2])
+    assert rows["otl-w4-host-b32"]["run_id"] == "1"
+    assert sources["otl-w4-host-b32"] == directories[1]
+    with pytest.raises(ValueError, match="ambiguous"):
+        completed_cases(directories)
 
 
 def test_finetune_measured_window_and_checkpoint(tmp_path, monkeypatch):
