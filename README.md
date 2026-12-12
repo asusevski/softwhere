@@ -161,7 +161,7 @@ cp tpu/config.env.example tpu/config.env
 | Phase | Provisioning | Machine / Topology | Slices | Command |
 |---|---|---|---:|---|
 | **1. Port & Smoke** | `SPOT` | `ct6e-standard-1t` (1 chip, 32 GiB HBM) | 1 | `./tpu/create_spot.sh` |
-| **2. Multi-Chip & kNN** | `SPOT` | `ct6e-standard-4t` (4 chips, 128 GiB HBM) | 1 | `./tpu/create_spot.sh --name softwhere-spot-4t --machine-type ct6e-standard-4t` |
+| **2. Multi-chip validation** | `FLEX_START` | `ct6e-standard-4t` (4 chips, 128 GiB HBM) | 1 | `./tpu/create_flex_start.sh --name softwhere-flex-4t` |
 | **3. Full Training** | `FLEX_START` (up to `168h`) | `ct6e-standard-4t` (4 chips) | 1 per run (2–4 for sweeps) | `./tpu/create_flex_start.sh --name softwhere-train-1` |
 | **3b. Optional Scale-Up** | `FLEX_START` MIG | `4x4` (4 × `ct6e-standard-4t`, 16 chips) | 1 multi-host | `./tpu/create_flex_start.sh --name softwhere-train-4x4 --multi-host 4x4` |
 
@@ -186,7 +186,68 @@ make verify-tpu
 
 # Multi-chip distributed verification on ct6e-standard-4t:
 ./tpu/run_tpu_dist.sh tpu/verify_tpu.py
-./tpu/run_tpu_dist.sh Open-TokenLearner/train.py --config Open-TokenLearner/configs/vit_b16_imagenette.yaml
+```
+
+#### Four-chip mini E2E
+
+Start on one prepared four-chip VM with Imagenette, the LookWhere DINOv2
+checkpoint and the experiment 4 div0 head on the data disk. Run from the
+repository root. Each process receives 64 images per update, for a global
+batch of 256. The commands write separate heads and keep the exp6 output intact.
+
+```bash
+mkdir -p personal/phase3
+(
+  set -e
+  cd lookwhere
+  export OMP_NUM_THREADS=4 SOFTWHERE_BACKEND=tpu
+  args=(--init-head softwhere_head_v10_sr_div0.pt --lambda-div 0 --seed 0
+        --batch-size 64 --steps 75 --input-mode device --verify-sync)
+  ../tpu/run_tpu_dist.sh mini_end_to_end.py "${args[@]}" \
+    --wandb-name p3-eager-4t --out ../personal/phase3/eager.pt
+  ../tpu/run_tpu_dist.sh mini_end_to_end.py "${args[@]}" --compile \
+    --wandb-name p3-compiled-4t --out ../personal/phase3/compiled.pt
+)
+```
+
+Ranks take disjoint, interleaved shards of the same 512-image list and sample
+with replacement within each shard. DDP averages gradients across ranks.
+`--verify-sync` compares the first gradients before clipping and the final
+head weights exactly. Rank zero writes the checkpoint and one W&B run with
+mean losses. Its XProf duty cycle and HBM cover one chip. Throughput counts
+images across **all** chips. Compare `perf/window_imgs_per_sec` for steps
+25–74 and `input/setup_and_loop_s` for elapsed time including setup and
+compilation. A larger global batch changes the training trajectory.
+The [one-chip and four-chip W&B comparison](https://forge.coreweave.com/wandb/cataluna84/softwhere/runs/oyv5a63j)
+includes the source run IDs, rates and paired charts.
+
+#### Distributed training on local images
+
+Both trainers accept class directories under `train/` and `val/` with matching
+class names. From the repository root, use a prepared Imagenette tree for
+LookWhere. Omitting `--image-folder` selects the original Hugging Face
+ImageNet-1k dataset and requires access to it.
+
+```bash
+mkdir -p personal/phase3
+./tpu/run_tpu_dist.sh lookwhere/finetune_imagenet.py \
+  --checkpoint lookwhere/lookwhere_dinov2.pt --num-classes 10 \
+  --image-folder Open-TokenLearner/data/imagenette2-320 --img-size 224 \
+  --k 128 --epochs 1 --batch-size 4 --num-workers 0 --log-every 2 \
+  --log-file personal/phase3/finetune.txt
+```
+
+Open-TokenLearner resolves the YAML data root relative to the working
+directory. The stock config runs ten epochs. For a short smoke test, use a
+copy with one epoch, zero warmup epochs, batch 4 for training and evaluation,
+and a small local dataset. Set `wandb.project` to your team project.
+
+```bash
+(
+  cd Open-TokenLearner
+  ../tpu/run_tpu_dist.sh train.py --config configs/vit_b16_imagenette.yaml \
+    --output ../personal/phase3/otl
+)
 ```
 
 ### 4. Live `tpu-top` Monitoring in a Terminal Window
@@ -478,10 +539,10 @@ classification or segmentation numbers.
 
 ## Current Limitations
 
-- **Multi-chip validation pending.** [Phase 1 results and all 18 W&B runs](https://github.com/engichang1467/softwhere/pull/2#issuecomment-7444646263)
-  cover single-chip TPU v6e experiments 1–7, online W&B logging and XProf.
-  The next distributed check is `./tpu/run_tpu_dist.sh tpu/verify_tpu.py` on
-  `ct6e-standard-4t`.
+- **Single-host scope.** [Phase 1](https://github.com/engichang1467/softwhere/pull/2#issuecomment-7444646263)
+  covers experiments 1–7 on one v6e. Four-chip testing covers one
+  `ct6e-standard-4t` host, mini E2E scaling and bounded training checks.
+  Multi-host training, full ImageNet streaming and convergence remain unverified.
 - **Downstream LookWhere harnesses not yet implemented:** The repo currently
   covers diagnostic coverage experiments (`exp1`–`exp7`), `lookwhere/finetune_imagenet.py`,
   and `Open-TokenLearner/train.py`. Full 518×518 ImageNet-1k PyTorch pretraining

@@ -32,6 +32,7 @@ from device_utils import (  # noqa: E402
     synchronize,
 )
 from modeling import TokenLearnerSelectorHead  # noqa: E402
+from tokenlearner.modules import LayerNorm  # noqa: E402
 
 
 def main() -> None:
@@ -75,6 +76,16 @@ def main() -> None:
             for p in head.parameters()
         )
         assert grads_ok, "TokenLearnerSelectorHead produced missing or non-finite gradients"
+
+        # TokenLearnerViT feeds BF16 tokens to a LayerNorm with FP32 weights.
+        # Check the actual lowering on TPU before starting a long training run.
+        if device.type == "tpu":
+            norm = LayerNorm(64).to(device)
+            tokens = torch.randn((2, 8, 64), device=device, dtype=torch.bfloat16, requires_grad=True)
+            with amp_autocast(device):
+                normalized = norm(tokens)
+            normalized.float().square().mean().backward()
+            assert torch.isfinite(tokens.grad).all().item(), "mixed precision LayerNorm backward failed"
 
         # 3. Portable CPU checkpoint round-trip (rank 0)
         if dist_ctx.is_main:
