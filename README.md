@@ -566,6 +566,65 @@ The released ViT-B weights, label rules and sampling choices here define a
 separate comparison. Sampled patch mIoU cannot substitute for supervised
 dense segmentation. Any `--limit` run is a smoke test.
 
+## What does the trained selector add?
+
+Run the ADE20K comparison on one four-chip host after preparing the transfer
+weights and dataset above. Allow 16 GiB of free shared storage for temporary
+features. Use a new directory per run. The 72-patch run sets the reference
+split for both exploratory budgets.
+
+```bash
+set -e
+export SOFTWHERE_BACKEND=tpu OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+run_budget() {
+  ./tpu/run_tpu_dist.sh lookwhere/selector_ablation.py --budget "$1" \
+    --output "personal/selector/k$1" --score-threads 8 "${@:2}"
+}
+run_budget 72
+digest=$(sha256sum personal/selector/k72/split.json | cut -d' ' -f1)
+run_budget 16 --expect-manifest "$digest"
+run_budget 128 --expect-manifest "$digest"
+```
+
+We keep one filename per SHA-256 of the ADE training JPEGs. To exclude known
+training or tuning inputs, supply `--exclude FILE` with one `training/*.jpg`
+path per line. This also excludes identical copies. The first 2,000 paths
+ranked by SHA-256 of `42/<relative path>` form an internal query set. The rest
+form the reference bank. Earlier transfer runs used these images as reference
+examples, so historical exposure is possible. The split hash covers image
+bytes and assignments. It does not cover masks or detect re-encoded duplicates.
+
+Each policy uses the same frozen ViT-B/14, 518 px crops, sampled positions and
+20-neighbor vote described above. Suffix **1** means unique patches. Suffix
+**2** also enforces minimum Chebyshev distance two. Ties favor lower patch IDs.
+
+| Policy | Scores and allocation |
+|---|---|
+| L | LookWhere MLP ranking |
+| A | Maximum over the four resized trained maps |
+| F | Four trained maps with equal quotas and shared exclusions |
+| U | Same quotas with freshly initialized heads, averaged over seeds 11, 23 and 47 |
+
+The primary test uses 72 patches and FP32 selector scoring. The BF16 replay
+changes selector autocast only. Both use the same FP32 prefix and extractor
+autocast. We report sampled patch top-1 differences in percentage points (pp).
+The spacing, pooled-map and quota effects sum to the full change
+`F2 − L1 = (L2 − L1) + (A2 − L2) + (F2 − A2)`.
+We also measure F2 − L2, F2 − U2, F1 − L1 and the interaction
+`(F2 − L2) − (F1 − L1)`.
+
+For each budget and precision, 20,000 paired image bootstrap draws give
+99.375% percentile intervals for eight contrasts (Bonferroni, 95% family
+target). These condition on the fixed bank and three control heads. Evidence
+for a practical trained advantage requires the lower bounds for **both**
+F2 − L2 and F2 − U2 to exceed +0.5 pp. Equivalence requires an interval
+strictly inside ±0.5 pp. An inconclusive result leaves both possibilities open.
+
+Each directory contains `split.json`, `per_image.json`, `metrics.json` and
+`intervals.png`. W&B records accuracies, contrasts, ties and FP32/BF16 patch
+overlap. XProf covers joint extraction. Inspect the launcher logs before
+reusing results. For a smoke test, set `--holdout 8 --bank-limit 32`.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:
