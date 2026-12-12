@@ -1,6 +1,20 @@
 """Pair-preserving samplers for the bank-first ADE ablation dataset."""
 
 
+class IndexedImages:
+    """Keep the original row alongside the samples delivered by each worker."""
+
+    def __init__(self, dataset):
+        self.dataset = dataset
+        self.train_count = dataset.train_count
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        return (*self.dataset[index], index)
+
+
 def _positive_even(name: str, value: int) -> None:
     if type(value) is not int or value <= 0 or value % 2:
         raise ValueError(f"{name} must be a positive even integer")

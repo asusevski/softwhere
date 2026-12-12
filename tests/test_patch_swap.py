@@ -65,8 +65,9 @@ def test_swap_end_to_end(tmp_path, monkeypatch):
     assert not list(out.glob("*-0.*"))
 
 
-@pytest.mark.parametrize("error", ["lattice", "repeated", "swap", "suppression", "unpadded"])
+@pytest.mark.parametrize("error", ["lattice", "repeated", "swap", "suppression", "unpadded", "order"])
 def test_invalid_intervention_blocks_publication(tmp_path, error):
+    rows = torch.arange(4)
     ids = _GRID_IDS.repeat(4, 3, 1)
     if error == "lattice":
         ids[0, 2, 0] += 1
@@ -76,10 +77,13 @@ def test_invalid_intervention_blocks_publication(tmp_path, error):
         ids[0, 0, 0] = ids[0, 0, 1] - 1
     elif error == "swap":
         ids[0, 1, 0] += 1
+    elif error == "order":
+        # Swapping an entire bank pair with a query pair preserves reciprocity.
+        rows = rows.roll(2)
     else:
         ids = ids[:2]
     path = tmp_path / "ids.pt"
-    torch.save(ids, path)
+    torch.save((rows, ids), path)
     with pytest.raises(ValueError, match=error):
         ab.audit_selections([path], list(range(4)), 2, tmp_path)
     assert not (tmp_path / "selections.pt").exists()

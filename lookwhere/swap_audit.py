@@ -9,10 +9,14 @@ from transfer_features import _GRID
 
 def audit_selections(paths, order, train_count, output):
     """Verify the intervention before publishing results. Keep IDs locally for replay."""
-    ids = torch.cat([torch.load(p, weights_only=True, map_location="cpu") for p in paths])
+    shards = [torch.load(p, weights_only=True, map_location="cpu") for p in paths]
+    rows = torch.cat([indices for indices, _ in shards])
+    if not torch.equal(rows, torch.tensor(order)):
+        raise ValueError("Extracted image rows do not match the expected pair order")
+    ids = torch.cat([patches for _, patches in shards])
     if ids.shape != (len(order), 3, 72) or ids.dtype != torch.long:
         raise ValueError("Expected unpadded [images, 3, 72] patch IDs")
-    ids = ids[torch.argsort(torch.tensor(order))]
+    ids = ids[torch.argsort(rows)]
     own, swapped, grid = ids.unbind(1)
     if not torch.equal(grid, _GRID_IDS.expand_as(grid)):
         raise ValueError("Fixed lattice changed")

@@ -36,10 +36,10 @@ def test_swap_matches_f2_and_keeps_recipient_inputs(weights):
     assert torch.equal(ids["G"], grid.repeat(4, 1))
 
     (pixels, prefixes, patches), = calls
-    assert torch.equal(pixels, images.repeat(3, 1, 1, 1))
+    assert torch.equal(pixels, images.repeat(4, 1, 1, 1))
     assert prefixes.dtype == torch.float32
-    assert torch.equal(prefixes, prefix.repeat(3, 1, 1))
-    assert torch.equal(patches, torch.cat([ids["O"], ids["S"], ids["G"]]))
+    assert torch.equal(prefixes, prefix.repeat(4, 1, 1))
+    assert torch.equal(patches, torch.cat([ids["O"], ids["O"], ids["S"], ids["G"]]))
     for arm in ids:
         assert ids[arm].shape == (4, 72) and ids[arm].dtype == torch.long
         assert ids[arm].device.type == "cpu" and (ids[arm].diff() > 0).all()

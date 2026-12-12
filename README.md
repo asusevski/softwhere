@@ -647,6 +647,13 @@ images never exchange locations with query images. The bank, holdout and
 per-chip batch sizes must all be even. The selector runs in FP32 and the
 extractor uses the configured autocast precision.
 
+Use the same per-chip batch size as the selector ablation. BF16 extraction
+on v6e can change the nearest neighbors when the batch shape changes.
+The extractor processes four groups (own, own, swapped, grid) and discards
+the first. This keeps F2 in its original slot at the same batch shape.
+Compare the OO per-image counts with the original FP32 F2 counts before
+interpreting the swap results.
+
 | Arm | Reference locations | Query locations |
 |---|---|---|
 | OO | Own four-map selection (F2) | Own |

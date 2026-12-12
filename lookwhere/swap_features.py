@@ -44,14 +44,17 @@ class SwapFeatures(TransferFeatures):
 
             # Only the IDs move between paired images. All three arms use the
             # recipient's pixels, FP32 prefix and sampled query locations.
-            patches = torch.cat(list(selections.values()))
+            # Changing the extractor batch from 4B to 3B perturbs BF16 embeddings
+            # on v6e. Match the original ablation's F2 slot (second group of
+            # four). The first group is padding and never enters scoring.
+            patches = torch.cat([own, own, swapped, selections["G"]])
             with amp_autocast(images.device):
                 sparse = self.model.extractor(
-                    images.repeat(3, 1, 1, 1), prefix.repeat(3, 1, 1),
+                    images.repeat(4, 1, 1, 1), prefix.repeat(4, 1, 1),
                     patches.to(images.device), return_sparse=True,
                 )
             values = upsample_grid_nn(
                 patches, sparse.float().cpu(), _GRID,
-                query_ids=positions.clamp_min(0).repeat(3, 1), canonical_ties=True,
+                query_ids=positions.clamp_min(0).repeat(4, 1), canonical_ties=True,
             )
-        return dict(zip(selections, values.split(batch), strict=True)), selections
+        return dict(zip(selections, values[batch:].split(batch), strict=True)), selections

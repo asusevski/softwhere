@@ -19,7 +19,7 @@ from ablation_stats import ARMS, BOOTSTRAP_DRAWS, MARGIN_PP, SEEDS, analyze
 from device_utils import cleanup_distributed, get_amp_dtype, init_distributed, seed_all
 from softwhere_experiment_utils import default_ade_root
 from swap_audit import audit_selections
-from swap_data import pair_order, pair_shard_indices
+from swap_data import IndexedImages, pair_order, pair_shard_indices
 from swap_features import SwapFeatures
 from swap_report import log_swap
 from swap_stats import analyze as analyze_swap
@@ -84,6 +84,7 @@ def prepare(args, ctx):
         manifest["train"] = manifest["train"][:args.bank_limit]
     data = AblationDataset(args.ade_root, manifest, seed=SEED)
     if args.patch_swap:
+        data = IndexedImages(data)
         sampler = pair_shard_indices(data.train_count, args.holdout, args.batch_size,
                                      ctx.rank, ctx.world_size)
         policies = 3
@@ -118,17 +119,19 @@ def selection_counts(selections, ties, valid, budget):
 @torch.no_grad()
 def extract(args, ctx, model, loader, tracker, profile):
     chunks = defaultdict(list)
-    patch_ids = []
+    patch_ids, row_ids = [], []
     counts = Counter()
     valid = max(0, len(loader.dataset) - ctx.rank * len(loader.sampler))
     with profile:
-        for step, (images, labels, positions) in enumerate(loader):
+        for step, batch in enumerate(loader):
+            images, labels, positions = batch[:3]
             tracker.start_step()
             with profile.step_context(step, label="ablation_features"):
                 take = min(valid, len(images))
                 inputs = images.to(ctx.device), positions.clamp_min(0)
                 if args.patch_swap:
                     values, selected = model(*inputs)
+                    row_ids.append(batch[3][:take])
                     patch_ids.append(torch.stack([selected[k][:take] for k in "OSG"], dim=1))
                 else:
                     values, selected, ties = model(*inputs, args.budget, replay=args.replay)
@@ -142,7 +145,7 @@ def extract(args, ctx, model, loader, tracker, profile):
                 print(f"Extraction {step + 1}/{len(loader)}", flush=True)
     features = {name: torch.cat(parts) for name, parts in chunks.items()}
     if args.patch_swap:
-        torch.save(torch.cat(patch_ids), args.output / f"ids-{ctx.rank}.pt")
+        torch.save((torch.cat(row_ids), torch.cat(patch_ids)), args.output / f"ids-{ctx.rank}.pt")
     return features, counts
 
 
@@ -202,6 +205,7 @@ def run_ablation(args, ctx):
     if args.patch_swap:
         order = pair_order(data.train_count, args.holdout)
         config.update(interval_pct=95, primary_contrast="OO-SS", grid=[8, 9], nms_distance=2,
+                      extractor_batch_per_chip=4 * args.batch_size, extractor_groups="OOSG",
                       swap_rule="within-split half rotation", bootstrap_unit="reciprocal query pair")
         model_type, log_results, job = SwapFeatures, log_swap, "patch-swap"
     else:
