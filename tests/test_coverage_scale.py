@@ -1,11 +1,12 @@
-"""Check matched data-size comparisons with void query images."""
+"""Check matched data-size and duration comparisons with void query images."""
 
+import hashlib
 import json
 
 import pytest
 import torch
 
-from coverage_scale import compare
+from coverage_scale import compare, compare_duration
 
 
 def _run(root, b, c, *, grid=80, digest="split", position=0, queries=100):
@@ -43,3 +44,23 @@ def test_refuse_unmatched_pairs(tmp_path, mismatch):
     full = _run(tmp_path / "full", 70, 73, **mismatch)
     with pytest.raises(ValueError):
         compare(small, full)
+
+
+def test_duration_checks_every_head_and_tests_only_endpoints(tmp_path):
+    for n, hits in [(250, 70), (1000, 79), (2000, 76), (4624, 74)]:
+        run = _run(tmp_path / f"heads-{n}", hits, hits + 1)
+        report = json.loads((run / "metrics.json").read_text())
+        suffix = "" if n == 4624 else f"-step-{n}"
+        for name in ("baseline", "regularized"):
+            weights = f"{name}:{n}".encode()
+            (tmp_path / f"{name}{suffix}.pt").write_bytes(weights)
+            report["config"][name + "_sha256"] = hashlib.sha256(weights).hexdigest()
+        (run / "metrics.json").write_text(json.dumps(report))
+    result = compare_duration(tmp_path)
+    assert result["accuracy_pct"]["C_1000"] == 80
+    assert {k: r["gain_pp"] for k, r in result["contrasts"].items()} == {
+        "B_4624-B_250": 4, "C_4624-C_250": 4, "C_4624-B_4624": 1, "C_4624-G": -5,
+    }
+    (tmp_path / "baseline-step-2000.pt").write_bytes(b"wrong checkpoint")
+    with pytest.raises(ValueError, match="baseline-step-2000"):
+        compare_duration(tmp_path)
