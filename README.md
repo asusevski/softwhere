@@ -537,9 +537,10 @@ field compares SoftWhere directly with this control. The residual difference
 still includes both the learned head and allocation across four maps.
 
 Choose a fresh output directory for each run. Each rank extracts a contiguous
-shard with fixed-size batches. Rank zero removes tail padding before scoring
-the global feature bank on CPU. Keep about 7 GiB free for temporary ADE shards
-on shared storage plus dataset caches. Results include checkpoint SHA-256 values,
+shard with fixed-size batches. Ranks split the budgets and remove tail padding
+before scoring against the full feature bank on CPU. Rank zero merges the
+scores and per-image counts. Allow at least 7 GiB for temporary ADE shards
+with three policies or 12 GiB with five, plus dataset caches. Results include checkpoint SHA-256 values,
 the seed, counts, scores and W&B URL in `metrics.json`. W&B receives the comparison
 chart, metrics and rank-zero profile when enabled. Profile times cover the paired
 extraction loop and cannot measure either policy in isolation.
@@ -565,6 +566,57 @@ intervals conditional on the extracted bank. ImageNet-HR queries share neighbors
 The released ViT-B weights, label rules and sampling choices here define a
 separate comparison. Sampled patch mIoU cannot substitute for supervised
 dense segmentation. Any `--limit` run is a smoke test.
+
+### Proposal Experiment 1 — full transfer with continued heads
+
+This measures whether the gains in object recall transfer to downstream
+tasks. Compare LookWhere, LookWhere with distance-2 NMS, the original
+four-map SoftWhere selector and its two continuations at 16, 72 and 128
+patches. Use the raw **4,624-update** heads from the
+[duration experiment](#does-longer-training-help-on-the-full-imagenette-split).
+B uses the CLS and map objectives. C also uses the coverage penalty.
+All methods share the same image, selector backbone pass and query locations.
+Keep the extractor batch at 16 per chip for each method.
+
+Run the following from the project root on the prepared four-chip host.
+Set `heads` to the completed duration run. Pick a fresh output directory.
+
+```bash
+set -e
+export SOFTWHERE_BACKEND=tpu OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+export WANDB_GROUP=proposal-transfer SOFTWHERE_XPROF=1 SOFTWHERE_XPROF_STEPS=5
+heads=personal/coverage-duration
+root=personal/proposal-transfer
+mkdir "$root"
+for task in hr ade; do
+    ./tpu/run_tpu_dist.sh lookwhere/transfer_eval.py --task "$task" \
+      --output "$root/$task" --spacing-control --budgets 16 72 128 \
+      --baseline "$heads/baseline.pt" --regularized "$heads/regularized.pt" \
+      --seed 42 --batch-size 16 --workers 4 --score-threads 8
+done
+uv run --no-sync python lookwhere/transfer_comparison.py "$root" > "$root/comparison.json"
+```
+
+Use all 5,000 ImageNet-HR images and the complete ADE20K training and
+validation folders. The latter includes 20,210 reference images and
+2,000 validation images. Its sampled top-1 and sampled mIoU differ from
+the earlier internal holdout within the training folder. The per-image
+files contain hit and query counts, including empty images. The comparison
+checks the counts, split sizes, model hashes and matched settings.
+
+For the primary C head compare top-1 with each LookWhere control at each
+budget on both tasks. The joint analysis uses 20,000 paired image bootstrap
+draws with Bonferroni adjustment across the 12 contrasts. The individual
+run files retain unadjusted 95% intervals. Report sampled mIoU as a point
+estimate. B and the original head provide descriptive checks.
+
+The timed extraction phase includes all five methods, all three budgets,
+data loading, profiling and writing shards. Throughput is unique images
+divided by this elapsed time. Scoring is timed separately. This four-chip
+ViT-B/14 probe cannot establish the proposal's ViT-S targets, a speedup
+over GRPO, or an absence of XLA recompilation. Full ImageNet-1K training,
+Mask2Former, LookThere and the 6 → 18 → 37 training curriculum each need
+their own matched experiment.
 
 ## What does the trained selector add?
 
