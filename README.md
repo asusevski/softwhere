@@ -333,6 +333,10 @@ images. Set `E2E_INPUT_MODE=stream` to force the original loader or
 `E2E_INPUT_MODE=device` to opt into caching on any backend. The Python flag
 is `--input-mode auto|stream|device`. Explicit device mode bypasses both limits.
 
+The default training batch remains 8. Use `make exp6 E2E_BATCH_SIZE=64`
+to train with a larger batch. Keeping the update count fixed increases the
+number of image draws, so compare loader modes at the same batch size.
+
 The cache is per process and lasts for one run. The default 512 images at
 518×518 require 1.54 GiB of FP32 pixels. Allow space for one host staging
 buffer, device layout padding and training activations. No checkpoint format
