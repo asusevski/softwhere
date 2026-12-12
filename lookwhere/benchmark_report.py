@@ -16,7 +16,10 @@ def paired_cases(rows):
     """Match by task and batch for training, or compare to batch 1 for evaluation."""
     for name, case in rows.items():
         task, batch = name.rsplit("-b", 1)
-        if task.endswith("-compiled"):
+        if task.endswith("-device"):
+            baseline = f"{task.removesuffix('-device')}-stream-b{batch}"
+            metric = "perf/window_imgs_per_sec"
+        elif task.endswith("-compiled"):
             baseline = f"{task.removesuffix('-compiled')}-eager-b{batch}"
             metric = "perf/window_imgs_per_sec"
         elif task in ("nms", "policy") and batch != "1":

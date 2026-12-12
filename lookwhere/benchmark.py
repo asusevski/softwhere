@@ -32,9 +32,12 @@ def cases(args, output):
                         yield name, ["resolution_parity.py", "--stage", "distill",
                                      "--out", str(output / f"{name}.pt"), *flags]
                     else:
-                        yield name, ["mini_end_to_end.py", "--lambda-div", "0",
-                                     "--init-head", "softwhere_head_v10_sr_div0.pt",
-                                     "--out", str(output / f"{name}.pt"), *flags]
+                        for inputs in args.input_modes:
+                            case = name if inputs == "auto" else f"e2e-{mode}-{inputs}-b{batch}"
+                            yield case, ["mini_end_to_end.py", "--lambda-div", "0",
+                                         "--init-head", "softwhere_head_v10_sr_div0.pt",
+                                         "--input-mode", inputs,
+                                         "--out", str(output / f"{case}.pt"), *flags]
         else:
             for batch in args.eval_batches:
                 name = f"{task}-b{batch}"
@@ -54,6 +57,8 @@ def main():
     parser.add_argument("--tasks", nargs="+", choices=tasks, default=tasks)
     parser.add_argument("--modes", nargs="+", choices=["eager", "compiled"], default=["eager", "compiled"])
     parser.add_argument("--batches", nargs="+", type=int, default=[8, 32, 64])
+    parser.add_argument("--input-modes", nargs="+", choices=["auto", "device", "stream"],
+                        default=["auto"], help="mini E2E image loading strategies")
     parser.add_argument("--eval-batches", nargs="+", type=int, default=[1, 16])
     parser.add_argument("--steps", type=int, default=75)
     parser.add_argument("--images", type=int, default=500)
