@@ -2,23 +2,21 @@ import math
 import torch.nn as nn
 import torch
 
-def upsample_grid_nn(all_keep_ids, all_keep_values, grid_size, K=5, distance_power=1):
+def upsample_grid_nn(all_keep_ids, all_keep_values, grid_size, K=5, distance_power=1, *, query_ids=None):
+    """Interpolate the grid, or only batch-specific flat positions [B, Q]."""
     batch_size, n_keep = all_keep_ids.shape
     channels = all_keep_values.shape[-1]
 
     device = all_keep_ids.device
-    rows = torch.arange(grid_size, device=device)
-    cols = torch.arange(grid_size, device=device)
-
-    grid_rows, grid_cols = torch.meshgrid(rows, cols, indexing='ij')
-    full_coords = torch.stack((grid_rows, grid_cols), dim=-1).view(-1, 2)
-    total_patches = full_coords.shape[0]
+    positions = torch.arange(grid_size**2, device=device)[None] if query_ids is None else query_ids
+    full_coords = torch.stack((positions // grid_size, positions % grid_size), dim=-1)
+    total_patches = full_coords.shape[1]
 
     r = all_keep_ids // grid_size
     c = all_keep_ids % grid_size
     known_coords = torch.stack([r, c], dim=-1)
 
-    full_coords_exp = full_coords.unsqueeze(0).unsqueeze(2)
+    full_coords_exp = full_coords.unsqueeze(2)
     known_coords_exp = known_coords.unsqueeze(1)
     
     diff = full_coords_exp - known_coords_exp
@@ -40,8 +38,9 @@ def upsample_grid_nn(all_keep_ids, all_keep_values, grid_size, K=5, distance_pow
     weights_exp = weights.unsqueeze(-1)
     filled = torch.sum(neighbor_values * weights_exp, dim=2)
 
-    filled_full = filled.view(batch_size, grid_size, grid_size, channels)
-    return filled_full
+    if query_ids is not None:
+        return filled
+    return filled.view(batch_size, grid_size, grid_size, channels)
 
 
 def interpolate_pos_encoding(patch_pos_embed: torch.Tensor, height: int, width: int, patch_size: int = 14) -> torch.Tensor:

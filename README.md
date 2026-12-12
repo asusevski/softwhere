@@ -513,6 +513,51 @@ profiling, and all updates. It excludes model construction, chart rendering
 and artifact uploads. Use `perf/window_imgs_per_sec` for sustained training
 speed after setup and profiling, and `xprof/peak_hbm_gib` for actual peak HBM.
 
+## Frozen vision transfer
+
+Use this paired evaluation to test whether patch selection transfers to downstream
+features. The numbered Make targets below still run the original diagnostics.
+Start with the DINOv2 LookWhere checkpoint and the raw mini E2E S=4 head produced
+by `make exp6`. Both policies share the frozen ViT-B/14 backbone, selector tokens
+and extractor. LookWhere takes the highest scores. SoftWhere uses per-map
+Chebyshev NMS at distance 2. Patch budgets default to 16, 72 and 128.
+
+```bash
+# Run from the repository root on one prepared four-chip host.
+./tpu/run_tpu_dist.sh lookwhere/transfer_eval.py --task hr --output personal/transfer/hr
+./tpu/run_tpu_dist.sh lookwhere/transfer_eval.py --task ade --output personal/transfer/ade
+# Small CPU wiring check with the same checkpoints and a local ADE tree.
+SOFTWHERE_BACKEND=cpu WANDB_MODE=disabled uv run --no-sync python lookwhere/transfer_eval.py \
+    --task ade --limit 8 --budgets 16 --workers 0 --batch-size 2 --output personal/transfer/smoke
+```
+
+Choose a fresh output directory for each run. Each rank extracts a contiguous
+shard with fixed-size batches. Rank zero removes tail padding before scoring
+the global feature bank on CPU. Keep about 5 GiB free for temporary ADE shards
+on shared storage plus dataset caches. Results include checkpoint SHA-256 values,
+the seed, counts, scores and W&B URL in `metrics.json`. W&B receives the comparison
+chart, metrics and rank-zero profile when enabled. Profile times cover the paired
+extraction loop and cannot measure either policy in isolation.
+
+| Task | Reference and queries | Result |
+|---|---|---|
+| `hr` | All 5,000 [ImageNet-HR](https://huggingface.co/datasets/antofuller/ImageNet-HR) test images at the pinned revision. For each CLS token exclude itself and take three neighbors. Each votes once per annotated class. | Image top-1, accepting any true label |
+| `ade` | `--ade-root` points to ADEChallengeData2016. Each image contributes up to ten non-void positions. Each validation position votes using 20 training neighbors. | Sampled patch top-1 and sampled mIoU over nonempty unions |
+
+We use cosine similarity, equal votes, and the lowest class ID on tied votes.
+Inputs use shorter-side resize and a 518 px center crop. ADE masks follow the
+same crop with nearest-neighbor resize. Each 14 px patch takes the modal raw
+label including void, then we exclude zero. The seed and image path determine
+the sampled coordinates for all policies and budgets. Only those coordinates
+need interpolation from the five nearest visible features. The reported gain
+is SoftWhere minus LookWhere in percentage points, with paired image bootstrap
+intervals conditional on the extracted bank. ImageNet-HR queries share neighbors.
+
+[LookWhere Table 12](https://arxiv.org/pdf/2505.18051v3#page=23) uses ViT-S.
+The released ViT-B weights, label rules and sampling choices here define a
+separate comparison. Sampled patch mIoU cannot substitute for supervised
+dense segmentation. Any `--limit` run is a smoke test.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:

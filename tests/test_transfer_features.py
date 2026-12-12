@@ -1,0 +1,129 @@
+"""Run paired feature extraction offline with small, seeded DINO-shaped weights."""
+
+import pytest
+import torch
+from timm.models.vision_transformer import VisionTransformer
+
+import modeling
+from device_utils import save_checkpoint_cpu
+from modeling import SelectorHead, TokenLearnerSelectorHead
+from softwhere_experiment_utils import foveal_maps_at_grid
+from transfer_features import TransferFeatures
+from utils import upsample_grid_nn
+
+
+BUDGETS = (16, 72, 128, 136, 219)
+
+
+def _tiny_transformer(img_size):
+    return VisionTransformer(
+        img_size=img_size, patch_size=14, embed_dim=16, num_heads=2, depth=1,
+        reg_tokens=4, no_embed_class=True, num_classes=0,
+    )
+
+
+@pytest.fixture
+def paired(monkeypatch, tmp_path):
+    # Replace only the large timm backbones. Exercise real checkpoint loading,
+    # both selector heads, prefix sharing, sparse extraction and interpolation.
+    def create_model(name, *, img_size, pretrained, **kwargs):
+        assert "dinov2" in name and not pretrained
+        return _tiny_transformer(img_size)
+
+    monkeypatch.setattr(modeling.timm, "create_model", create_model)
+    checkpoint = tmp_path / "lookwhere_dinov2.pt"
+    head = tmp_path / "head.pt"
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(17)
+        save_checkpoint_cpu({
+            "selector": {
+                "backbone": _tiny_transformer(154).state_dict(),
+                "head": SelectorHead(16, 16).state_dict(),
+            },
+            "extractor": _tiny_transformer(518).state_dict(),
+        }, checkpoint)
+        reference_head = TokenLearnerSelectorHead(16, sr_mode="conv", sr_ratio=4).eval()
+        save_checkpoint_cpu(reference_head.state_dict(), head)
+        model = TransferFeatures(checkpoint, head, torch.device("cpu"))
+        images = torch.randn(2, 3, 518, 518)
+    return model, reference_head, images
+
+
+def _descending(scores):
+    values = scores.tolist()
+    return sorted(range(len(values)), key=values.__getitem__, reverse=True)
+
+
+def _reference_nms(maps, k):
+    """Scalar greedy reference with a set of excluded grid coordinates."""
+    quota = (k + len(maps) - 1) // len(maps)
+    picked, blocked = [], set()
+    for i, scores in enumerate(maps):
+        for idx in _descending(scores):
+            if len(picked) >= min(k, (i + 1) * quota):
+                break
+            y, x = divmod(idx, 37)
+            if (y, x) not in blocked:
+                picked.append(idx)
+                blocked.update((y + dy, x + dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1))
+    if len(picked) < k:
+        used = set(picked)
+        picked.extend(idx for idx in _descending(maps.amax(0)) if idx not in used)
+    return picked[:k]
+
+
+@pytest.mark.parametrize("task", ["hr", "ade"])
+@torch.inference_mode()
+def test_paired_features_against_independent_selection_and_dense_extraction(paired, task):
+    model, reference_head, images = paired
+    assert all(not module.training for module in model.modules())
+    if task == "hr":
+        positions = torch.empty(2, 0, dtype=torch.long)
+        # Force a tie at every budget boundary for the LookWhere policy.
+        model.model.selector.head.w2.weight.zero_()
+        model.model.selector.head.w2.bias.zero_()
+    else:
+        positions = torch.tensor([
+            [0, 36, 37, 73, 74, 615, 684, 1332, 1368, 0],
+            [137, 459, 1, 35, 1367, 200, 684, 999, 44, 2],
+        ])
+
+    selected = model.model.selector(images)
+    reference_head(selected["patch_tokens"])
+    maps = foveal_maps_at_grid(reference_head, 37)
+    look_order = torch.tensor([_descending(row) for row in selected["selector_map"]])
+
+    calls, ids = [], []
+    model.model.selector.register_forward_hook(lambda *_: calls.append("selector"))
+    model.head.register_forward_hook(lambda *_: calls.append("head"))
+    hook = model.model.extractor.register_forward_pre_hook(lambda _, args: ids.append(args[2]))
+    actual = model(images, positions, BUDGETS)
+    hook.remove()
+    assert calls == ["selector", "head"]
+    assert len(ids) == len(actual) == 2 * len(BUDGETS)
+
+    for i, k in enumerate(BUDGETS):
+        soft_ids = torch.tensor([_reference_nms(row, k) for row in maps])
+        for j, (method, expected_ids) in enumerate((("lookwhere", look_order[:, :k]),
+                                                   ("softwhere", soft_ids))):
+            assert torch.equal(ids[2 * i + j], expected_ids)
+            expected = model.model.extractor(
+                images, selected["prefix_tokens"], expected_ids, return_only_cls=task == "hr",
+            )
+            if task == "ade":
+                expected = expected.flatten(1, 2)[torch.arange(2)[:, None], positions]
+            output = actual[f"{method}_k{k}"]
+            assert output.dtype == torch.float32 and output.device.type == "cpu"
+            torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("k", BUDGETS)
+def test_sampled_interpolation_matches_dense(k):
+    rng = torch.Generator().manual_seed(k)
+    ids = torch.stack([torch.randperm(37**2, generator=rng)[:k] for _ in range(3)])
+    values = torch.randn(3, k, 16, generator=rng)
+    queries = torch.randint(37**2, (3, 10), generator=rng)
+    queries[:, :2] = ids[:, :2]
+    dense = upsample_grid_nn(ids, values, 37).flatten(1, 2)
+    sampled = upsample_grid_nn(ids, values, 37, query_ids=queries)
+    assert torch.equal(sampled, dense[torch.arange(3)[:, None], queries])

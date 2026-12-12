@@ -63,7 +63,8 @@ class Extractor(nn.Module):
         self.grid_size = img_size // patch_size
         self.to(device)
 
-    def forward(self, x, selector_prefix_tokens, keep_patch_indices, return_only_cls=False, keep_gate=None):
+    def forward(self, x, selector_prefix_tokens, keep_patch_indices, return_only_cls=False,
+                keep_gate=None, *, return_sparse=False):
         x = self.model.patch_embed(x)  # (bs, num_patches, dim)
         x = x + self.model.pos_embed  # (bs, num_patches, dim)
 
@@ -91,6 +92,8 @@ class Extractor(nn.Module):
             return x[:, 0, :]
         
         x_patches = x[:, num_prefix:, :]  # (bs, num_patches, dim)
+        if return_sparse:
+            return x_patches
         return upsample_grid_nn(
             all_keep_ids=keep_patch_indices,
             all_keep_values=x_patches,
