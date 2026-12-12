@@ -16,7 +16,22 @@ import benchmark_classifiers as bench
 from benchmark_report import paired_cases
 import finetune_imagenet as lw
 from tokenlearner.inputs import NormalizeBatch
+from tokenlearner.checkpoint import capture_rng, restore_rng
 import train as otl
+
+
+def test_checkpoint_uses_public_accelerator_rng(monkeypatch):
+    saved = torch.arange(8, dtype=torch.uint8)
+    restored = []
+    backend = SimpleNamespace(get_rng_state=lambda: pytest.fail("restricted backend getter"),
+                              set_rng_state=restored.append)
+    monkeypatch.setattr(torch, "tpu", backend, raising=False)
+    monkeypatch.setattr(torch.accelerator, "random", SimpleNamespace(get_rng_state=lambda: saved),
+                        raising=False)
+    ctx = SimpleNamespace(rank=0, enabled=False, device=SimpleNamespace(type="tpu"))
+    state = capture_rng(ctx)
+    restore_rng(ctx, state)
+    torch.testing.assert_close(restored[0], saved)
 
 
 @pytest.mark.parametrize("trainer", ["lookwhere", "otl"])
