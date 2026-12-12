@@ -4,10 +4,10 @@
 # uninterrupted training runs (up to 7 days / 168h, powered by DWS).
 #
 # Single-host mode (default, 1 x ct6e-standard-4t = 4 chips):
-#   ./tpu/create_flex_start.sh --name softwhere-train-1 --max-run-duration 72h
+#   ./tpu/create_flex_start.sh --name softwhere-train-1 --max-run-duration "${HOURS}h"
 #
 # Multi-host MIG mode (optional scale-up, e.g. 2x4 = 2 VMs / 8 chips, 4x4 = 4 VMs / 16 chips):
-#   ./tpu/create_flex_start.sh --name softwhere-train-4x4 --multi-host 4x4 --max-run-duration 72h
+#   ./tpu/create_flex_start.sh --name softwhere-train-4x4 --multi-host 4x4 --max-run-duration "${HOURS}h"
 
 set -euo pipefail
 
@@ -19,7 +19,7 @@ ZONE="${ZONE:-europe-west4-a}"
 REGION="${ZONE%-*}"
 VM_NAME="${VM_NAME:-softwhere-flex-4t}"
 MACHINE_TYPE="ct6e-standard-4t"
-MAX_RUN_DURATION="24h"
+MAX_RUN_DURATION=""
 REQUEST_VALID_FOR="2h"
 DISK_NAME="${DISK_NAME:-softwhere-data}"
 DISK_DEVICE_NAME="${DISK_DEVICE_NAME:-data-disk}"
@@ -35,7 +35,10 @@ while [[ $# -gt 0 ]]; do
     --name) VM_NAME="$2"; shift 2 ;;
     --machine-type) MACHINE_TYPE="$2"; shift 2 ;;
     --zone) ZONE="$2"; REGION="${ZONE%-*}"; shift 2 ;;
-    --max-run-duration) MAX_RUN_DURATION="$2"; shift 2 ;;
+    --max-run-duration)
+      MAX_RUN_DURATION="${2:-}"
+      [[ -n "$MAX_RUN_DURATION" ]] || break
+      shift 2 ;;
     --request-valid-for) REQUEST_VALID_FOR="$2"; shift 2 ;;
     --disk) DISK_NAME="$2"; ATTACH_DISK=1; shift 2 ;;
     --no-disk) ATTACH_DISK=0; shift ;;
@@ -44,11 +47,11 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help)
       cat <<USAGE
-Usage: $0 [options]
+Usage: $0 --max-run-duration DUR [options]
   --name NAME                  Instance or MIG base name (default: $VM_NAME)
   --machine-type TYPE          Machine type (default: ct6e-standard-4t)
   --zone ZONE                  GCP zone (default: $ZONE)
-  --max-run-duration DUR       Max run time, 1h..168h (default: 24h; 168h = 7 days)
+  --max-run-duration DUR       Required per launch, from 1h to 168h (no default)
   --request-valid-for DUR      Queue wait window for single-host request (default: 2h)
   --disk NAME                  Hyperdisk to attach in single-host mode (default: $DISK_NAME)
   --no-disk                    Do not attach a separate Hyperdisk
@@ -61,6 +64,11 @@ USAGE
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
+
+if [[ ! "$MAX_RUN_DURATION" =~ ^([1-9][0-9]{0,2})h$ ]] || (( BASH_REMATCH[1] > 168 )); then
+  echo "Choose --max-run-duration for this launch (whole hours, 1h to 168h)." >&2
+  exit 2
+fi
 
 run_cmd() {
   if [[ "$DRY_RUN" == "1" ]]; then

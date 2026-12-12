@@ -162,8 +162,15 @@ cp tpu/config.env.example tpu/config.env
 |---|---|---|---:|---|
 | **1. Port & Smoke** | `SPOT` | `ct6e-standard-1t` (1 chip, 32 GiB HBM) | 1 | `./tpu/create_spot.sh` |
 | **2. Multi-Chip & kNN** | `SPOT` | `ct6e-standard-4t` (4 chips, 128 GiB HBM) | 1 | `./tpu/create_spot.sh --name softwhere-spot-4t --machine-type ct6e-standard-4t` |
-| **3. Full Training** | `FLEX_START` (up to `168h`) | `ct6e-standard-4t` (4 chips) | 1 per run (2–4 for sweeps) | `./tpu/create_flex_start.sh --name softwhere-train-1 --max-run-duration 72h` |
-| **3b. Optional Scale-Up** | `FLEX_START` MIG | `4x4` (4 × `ct6e-standard-4t`, 16 chips) | 1 multi-host | `./tpu/create_flex_start.sh --name softwhere-train-4x4 --multi-host 4x4 --max-run-duration 72h` |
+| **3. Full Training** | `FLEX_START` (up to `168h`) | `ct6e-standard-4t` (4 chips) | 1 per run (2–4 for sweeps) | `./tpu/create_flex_start.sh --name softwhere-train-1 --max-run-duration "${HOURS}h"` |
+| **3b. Optional Scale-Up** | `FLEX_START` MIG | `4x4` (4 × `ct6e-standard-4t`, 16 chips) | 1 multi-host | `./tpu/create_flex_start.sh --name softwhere-train-4x4 --multi-host 4x4 --max-run-duration "${HOURS}h"` |
+
+Before **each** FLEX_START launch, choose the maximum runtime in whole hours
+(`1` through `168`). Run `read -rp "Runtime for this launch (hours)? " HOURS`
+in Bash, then use the appropriate command above. The launcher requires a value
+even for dry runs. Queue time is separate. Plan for setup and checkpointing
+within the runtime. CT6E rejected changing this limit on a running VM.
+The VM is deleted at expiry and the separately attached data disk persists.
 
 Pass `--dry-run` to any provisioning script (`create_disk.sh`, `create_spot.sh`,
 `create_flex_start.sh`) to inspect the exact `gcloud` commands first.

@@ -338,3 +338,16 @@ def test_tpu_scripts_dry_run(script_args, expected_snippets):
     out = res.stdout
     for snippet in expected_snippets:
         assert snippet in out, f"Expected {snippet!r} in output:\n{out}"
+
+
+@pytest.mark.parametrize("scope", [[], ["--multi-host", "2x4"]])
+@pytest.mark.parametrize("duration", [[], ["--max-run-duration"], ["--max-run-duration", "0h"],
+                                      ["--max-run-duration", "169h"], ["--max-run-duration", "abc"]])
+def test_flex_start_requires_runtime_per_launch(scope, duration):
+    result = subprocess.run(
+        ["bash", "tpu/create_flex_start.sh", "--dry-run", *scope, *duration],
+        cwd=REPO_ROOT, text=True, capture_output=True,
+    )
+    assert result.returncode == 2
+    assert "--max-run-duration" in result.stderr
+    assert not result.stdout
