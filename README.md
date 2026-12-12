@@ -681,6 +681,87 @@ The local `selections.pt` contains sorted O, S and G patch IDs for every image
 in manifest order (bank then queries). W&B receives the aggregate scores,
 intervals, location overlap and joint extraction profile.
 
+## Does spatial coverage explain the grid advantage?
+
+Use the same four-chip host, ADE split and checkpoints as the patch swap.
+The endpoint is sampled ADE patch top-1 on previously explored training
+images. Coverage here measures **distance to a retained patch**. It says
+nothing directly about object recall or full-mask segmentation.
+
+| Arm | How the 72 locations are selected |
+|---|---|
+| O | Original four-map v10 head, 18 picks per map with distance-2 suppression |
+| G | Fixed 8 × 9 grid |
+| J | Move each grid point independently by −1, 0 or +1 along each axis |
+| R | Draw one of 256 randomized band layouts matched to G on the full lattice |
+| B | Continue training O with the existing class and map objectives |
+| C | Repeat B with an extra penalty for uneven spatial mass |
+
+J and R depend only on the original manifest row and seed (11, 23 or 47).
+R varies the orientation, number of points in each band and small offsets.
+Every accepted layout differs from G by at most 0.012 in mean nearest
+Euclidean distance and 0.4 percentage points in the fraction within two
+units across all 1,369 sites. All arms enforce unique picks and a minimum
+Chebyshev spacing of two at evaluation. Each arm uses its own policy on
+both the reference and query sides, with identical interpolation and 20-NN
+voting. The first four-group extractor batch keeps O second and G fourth.
+Check their per-image counts against OO and GG from the matched swap run.
+
+Run the following in Bash with at least 6 GiB of free scratch space plus
+space for profiles. Use a fresh directory for each replication.
+
+```bash
+set -e
+export SOFTWHERE_BACKEND=tpu OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+export WANDB_GROUP=coverage-k72 SOFTWHERE_XPROF=1 SOFTWHERE_XPROF_STEPS=5
+digest=$(sha256sum personal/selector/swap72/split.json)
+root=personal/coverage-k72
+mkdir "$root"
+probe=(./tpu/run_tpu_dist.sh lookwhere/coverage_eval.py
+       --expect-manifest "${digest%% *}" --batch-size 16 --workers 4 --score-threads 8)
+"${probe[@]}" --study controls --output "$root/controls"
+
+for arm in baseline regularized; do
+    weight=0
+    if [[ $arm == regularized ]]; then weight=1; fi
+    ./tpu/run_tpu_dist.sh lookwhere/mini_end_to_end.py \
+      --checkpoint lookwhere/lookwhere_dinov2.pt \
+      --init-head lookwhere/softwhere_head_v10_sr_div0_mini_e2e_cls.pt \
+      --image-glob 'Open-TokenLearner/data/imagenette2-320/train/*/*.JPEG' \
+      --stratified --n-images 512 --seed 42 --budget 72 --batch-size 16 \
+      --steps 250 --input-mode device --lr 3e-5 --verify-sync --log-every 25 \
+      --lambda-cls 1 --lambda-map 1 --lambda-pat 0 --lambda-div 0 \
+      --lambda-coverage "$weight" --out "$root/$arm.pt" --wandb-name "coverage-$arm"
+done
+
+"${probe[@]}" --study heads --output "$root/heads" \
+    --baseline "$root/baseline.pt" --regularized "$root/regularized.pt"
+```
+
+Both continuations freeze the backbone and extractor. They start at O
+with fresh AdamW optimizers and use the same class-balanced Imagenette
+training sample, drawn round robin after a seeded shuffle within each
+class. Compare the logged image manifest hashes. Training uses the
+existing straight-through aggregate top-k. C also pools each foveal map
+into 8 × 9 equal-area cells in FP32, normalizes each map and averages
+the four distributions. Its extra loss is KL(uniform ‖ mixture). This
+encourages spread in the scores without guaranteeing spread in the
+final hard picks.
+
+Compare **J − G**, **R − G**, **C − B** and **C − G** in percentage points.
+Average the three seed scores within each paired sample. Resample
+whole query images 20,000 times with seed 42, conditional on the banks,
+layout seeds and head checkpoints. Use 98.75% percentile intervals for
+a 95% Bonferroni family target across the four tests. Intervals wholly
+above +0.5 pp indicate a useful gain, wholly below −0.5 pp a loss and
+strictly inside ±0.5 pp equivalence. Otherwise report inconclusive.
+
+Each study saves `split.json`, `selections.pt` (manifest-order patch IDs
+and sampled positions), `per_image.json`, `metrics.json` and `intervals.png`.
+The W&B summaries separate full-lattice coverage across bank and query
+images from coverage on valid sampled query positions. XProf measures
+joint extraction, so its timings cannot rank individual policies.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:

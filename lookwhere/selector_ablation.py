@@ -31,12 +31,8 @@ from wandb_xprof import (
 SEED = 42
 
 
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def add_data_arguments(parser):
     parser.add_argument("--output", type=Path, required=True, help="New shared output directory")
-    parser.add_argument("--budget", type=int, choices=(16, 72, 128), default=72)
-    parser.add_argument("--patch-swap", action="store_true",
-                        help="Test own, exchanged and fixed-grid patch IDs at k=72 with FP32 selectors")
     parser.add_argument("--ade-root", type=Path, default=default_ade_root())
     parser.add_argument("--checkpoint", type=Path, default=HERE / "lookwhere_dinov2.pt")
     parser.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
@@ -47,15 +43,27 @@ def parse_args(argv=None):
     parser.add_argument("--batch-size", type=int, default=16, help="Per rank")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--score-threads", type=int, help="CPU threads per rank for the kNN vote")
-    parser.add_argument("--no-replay", dest="replay", action="store_false",
-                        help="Omit BF16 selector sensitivity check")
-    args = parser.parse_args(argv)
+
+
+def validate_data_arguments(parser, args):
     if min(args.batch_size, args.holdout) < 1 or args.workers < 0:
         parser.error("Batch size and holdout must be positive and workers nonnegative")
     if args.bank_limit is not None and args.bank_limit < 2:
         parser.error("The 20-neighbor vote requires at least two reference images")
     if args.score_threads is not None and args.score_threads < 1:
         parser.error("--score-threads must be positive")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_data_arguments(parser)
+    parser.add_argument("--budget", type=int, choices=(16, 72, 128), default=72)
+    parser.add_argument("--patch-swap", action="store_true",
+                        help="Test own, exchanged and fixed-grid patch IDs at k=72 with FP32 selectors")
+    parser.add_argument("--no-replay", dest="replay", action="store_false",
+                        help="Omit BF16 selector sensitivity check")
+    args = parser.parse_args(argv)
+    validate_data_arguments(parser, args)
     if args.patch_swap:
         if args.budget != 72 or args.batch_size % 2 or args.holdout % 2 or (args.bank_limit or 0) % 2:
             parser.error("--patch-swap requires budget 72 and even batch, holdout and bank sizes")
@@ -67,7 +75,7 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def prepare(args, ctx):
+def prepare_data(args, ctx):
     """Only rank zero hashes source files. All ranks read the same split before loading weights."""
     path = args.output / "split.json"
     if ctx.is_main:
@@ -82,7 +90,11 @@ def prepare(args, ctx):
     manifest = json.loads(path.read_text())
     if args.bank_limit:
         manifest["train"] = manifest["train"][:args.bank_limit]
-    data = AblationDataset(args.ade_root, manifest, seed=SEED)
+    return AblationDataset(args.ade_root, manifest, seed=SEED), digest
+
+
+def prepare(args, ctx):
+    data, digest = prepare_data(args, ctx)
     if args.patch_swap:
         data = IndexedImages(data)
         sampler = pair_shard_indices(data.train_count, args.holdout, args.batch_size,
@@ -91,13 +103,16 @@ def prepare(args, ctx):
     else:
         sampler = shard_indices(len(data), args.batch_size, ctx.rank, ctx.world_size)
         policies = len(ARMS) * (2 if args.replay else 1)
+    return make_loader(args, ctx, data, sampler, policies), digest
+
+
+def make_loader(args, ctx, data, sampler, policies):
     # Shards store float32, ten queried patch features per image and policy.
     size = len(sampler) * ctx.world_size * 10 * 768 * 4 * policies
     if shutil.disk_usage(args.output).free < size + 256 * 1024**2:
         raise OSError(f"Need {size / 1024**3:.2f} GiB for features plus working space")
-    loader = DataLoader(data, sampler=sampler, batch_size=args.batch_size, num_workers=args.workers,
-                        pin_memory=ctx.device.type == "cuda")
-    return loader, digest
+    return DataLoader(data, sampler=sampler, batch_size=args.batch_size, num_workers=args.workers,
+                      pin_memory=ctx.device.type == "cuda")
 
 
 def selection_counts(selections, ties, valid, budget):
