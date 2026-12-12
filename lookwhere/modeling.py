@@ -249,7 +249,7 @@ class Selector(nn.Module):
 
         self.to(device)
     
-    def forward(self, x):
+    def forward(self, x, *, fp32_resize=False):
         # x is shape (bs, C, high_res_H, high_res_W)
         x = F.interpolate(x, size=(self.img_size, self.img_size), mode='bilinear', align_corners=False)
         x = self.model.patch_embed(x)  # (bs, num_patches, dim)
@@ -290,6 +290,9 @@ class Selector(nn.Module):
             # TokenLearner head returns the aggregated importance map already at
             # (bs, 1, input_grid_size, input_grid_size); skip the (i j) rearrange.
             selector_map = self.head(patch_tokens)
+        if fp32_resize:
+            # Match the foveal map resize without changing backbone or head precision.
+            selector_map = selector_map.float()
         selector_map = F.interpolate(selector_map, size=(self.target_grid_size, self.target_grid_size), mode='bilinear', align_corners=False)
         selector_map = rearrange(selector_map, "b 1 h w -> b (h w)")
         

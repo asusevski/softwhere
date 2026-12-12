@@ -549,7 +549,10 @@ extraction loop and cannot measure either policy in isolation.
 | `hr` | All 5,000 [ImageNet-HR](https://huggingface.co/datasets/antofuller/ImageNet-HR) test images at the pinned revision. For each CLS token exclude itself and take three neighbors. Each votes once per annotated class. | Image top-1, accepting any true label |
 | `ade` | `--ade-root` points to ADEChallengeData2016. Each image contributes up to ten non-void positions. Each validation position votes using 20 training neighbors. | Sampled patch top-1 and sampled mIoU over nonempty unions |
 
-We use cosine similarity, equal votes, and the lowest class ID on tied votes.
+Both policies resize their selector scores in FP32 before ranking. This keeps
+the backbone and extractor in the configured precision. For interpolation,
+ties in spatial distance go to the lowest flat patch ID, independent of pick
+order. We use cosine similarity, equal votes and the lowest ID on tied votes.
 Inputs use shorter-side resize and a 518 px center crop. ADE masks follow the
 same crop with nearest-neighbor resize. Each 14 px patch takes the modal raw
 label including void, then we exclude zero. The seed and image path determine

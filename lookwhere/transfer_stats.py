@@ -4,7 +4,7 @@ import torch
 from torch import Tensor
 
 
-_RESAMPLES = 2_000
+BOOTSTRAP_DRAWS = 2_000
 _INDEX_BUDGET = 262_144  # 2 MiB of int64 indices per chunk, or one large image draw.
 
 
@@ -46,12 +46,12 @@ def paired_gain(
     weights = queries.double()
     gain = 100.0 * delta.sum() / weights.sum()
     rng = torch.Generator(device="cpu").manual_seed(seed)
-    draws = torch.empty(_RESAMPLES, dtype=torch.float64, device="cpu")
+    draws = torch.empty(BOOTSTRAP_DRAWS, dtype=torch.float64, device="cpu")
     n = len(queries)
     chunk = max(1, _INDEX_BUDGET // n)
     filled = 0
-    while filled < _RESAMPLES:
-        size = min(chunk, _RESAMPLES - filled)
+    while filled < BOOTSTRAP_DRAWS:
+        size = min(chunk, BOOTSTRAP_DRAWS - filled)
         indices = torch.randint(n, (size, n), generator=rng, device="cpu")
         denominator = weights[indices].sum(dim=1)
         numerator = delta[indices].sum(dim=1)

@@ -57,11 +57,14 @@ class TransferFeatures(torch.nn.Module):
         [B, D] CLS features. Flat grid positions [B, 10] request [B, 10, D]
         interpolated features, using at least five selected patches.
         """
-        selected = self.model.selector(images)
+        selected = self.model.selector(images, fp32_resize=True)
         self.head(selected["patch_tokens"])
         maps = foveal_maps_at_grid(self.head, _GRID).cpu()
-        # Stable sorting gives lower flat indices priority on equal scores.
         mlp_scores = selected["selector_map"].cpu()
+        assert mlp_scores.dtype == maps.dtype == torch.float32, (
+            f"Expected FP32 ranking maps, got MLP {mlp_scores.dtype} and foveal {maps.dtype}"
+        )
+        # Stable sorting gives lower flat indices priority on equal scores.
         order = mlp_scores.argsort(dim=-1, descending=True, stable=True)
         prefix = selected["prefix_tokens"]
         features = {}
@@ -80,7 +83,9 @@ class TransferFeatures(torch.nn.Module):
                     values = cls.float().cpu()
                 else:
                     sparse = self.model.extractor(images, prefix, indices, return_sparse=True)
-                    # Reuse the CPU indices to avoid a second transfer.
-                    values = upsample_grid_nn(ids, sparse.float().cpu(), _GRID, query_ids=positions)
+                    # Break spatial ties by patch ID only after extraction.
+                    values = upsample_grid_nn(
+                        ids, sparse.float().cpu(), _GRID, query_ids=positions, canonical_ties=True
+                    )
                 features[f"{name}_k{k}"] = values
         return features

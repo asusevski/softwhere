@@ -17,7 +17,7 @@ from softwhere_experiment_utils import default_ade_root
 from transfer_data import IMAGENET_REVISION, TransferDataset
 from transfer_features import TransferFeatures
 from transfer_scores import score_transfer
-from transfer_stats import paired_gain
+from transfer_stats import BOOTSTRAP_DRAWS, paired_gain
 from wandb_xprof import (
     StepPerfTracker, XProfCapture, finish_distributed_run, init_wandb_run, is_wandb_active,
     log_bar_comparison,
@@ -124,6 +124,8 @@ def run_eval(args, ctx):
         "budgets": args.budgets, "world_size": ctx.world_size, "architecture": "DINOv2 ViT-B/14",
         "head": args.head.name, "checkpoint": args.checkpoint.name, "resolution": 518,
         "nms_distance": 2, "spacing_control": args.spacing_control, "foveas": 4,
+        "map_resize_dtype": "float32", "spatial_tie_break": "lowest flat patch ID",
+        "bootstrap_draws": BOOTSTRAP_DRAWS, "bootstrap_unit": "image",
         "vote": "uniform cosine, lowest class on ties",
         "neighbors": 3 if args.task == "hr" else 20,
     }
@@ -162,10 +164,16 @@ def run_eval(args, ctx):
                 run.log({f"eval/{key}/{metric}": value for key, row in results.items()
                          for metric, value in row.items()})
                 metric = "ImageNet-HR image" if args.task == "hr" else "ADE20K sampled patch"
-                log_bar_comparison(run, chart_key="transfer/top1", table_key="transfer/scores",
-                                   title=f"{metric} top-1 · ViT-B/14", ylabel="Accuracy (%)",
-                                   labels=list(results), values=[r["top1_pct"] for r in results.values()],
-                                   out_path=args.output / "top1.png")
+                # Each budget needs its own baseline for the table's delta column.
+                for k in args.budgets:
+                    keys = [key for key in results if key.endswith(f"_k{k}")]
+                    log_bar_comparison(
+                        run, chart_key=f"transfer/top1_k{k}", table_key=f"transfer/scores_k{k}",
+                        title=f"{metric} top-1 · ViT-B/14 · {k} patches", ylabel="Accuracy (%)",
+                        labels=keys, values=[results[key]["top1_pct"] for key in keys],
+                        baseline_value=results[f"lookwhere_k{k}"]["top1_pct"],
+                        out_path=args.output / f"top1_k{k}.png",
+                    )
                 run.save(str(output), base_path=str(args.output), policy="now")
             profile.log_to_wandb(run, perf_tracker=tracker, title=name)
     finish_distributed_run(ctx)

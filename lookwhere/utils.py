@@ -2,10 +2,23 @@ import math
 import torch.nn as nn
 import torch
 
-def upsample_grid_nn(all_keep_ids, all_keep_values, grid_size, K=5, distance_power=1, *, query_ids=None):
-    """Interpolate the grid, or only batch-specific flat positions [B, Q]."""
+
+def upsample_grid_nn(
+    all_keep_ids, all_keep_values, grid_size, K=5, distance_power=1, *,
+    query_ids=None, canonical_ties=False,
+):
+    """Interpolate the grid, or only batch-specific flat positions [B, Q].
+
+    With canonical_ties, equally distant neighbors prefer lower flat patch IDs.
+    For unique IDs this makes interpolation independent of selection order.
+    """
     batch_size, n_keep = all_keep_ids.shape
     channels = all_keep_values.shape[-1]
+
+    if canonical_ties:
+        # Sort each image once. Stable distance sorting preserves this tie order.
+        all_keep_ids, order = all_keep_ids.sort(dim=1)
+        all_keep_values = all_keep_values.gather(1, order.unsqueeze(-1).expand_as(all_keep_values))
 
     device = all_keep_ids.device
     positions = torch.arange(grid_size**2, device=device)[None] if query_ids is None else query_ids
@@ -25,7 +38,10 @@ def upsample_grid_nn(all_keep_ids, all_keep_values, grid_size, K=5, distance_pow
     if distance_power != 1:
         dists = dists ** distance_power
 
-    sorted_indices = torch.argsort(dists, dim=-1)[:, :, :K]
+    if canonical_ties:
+        sorted_indices = torch.argsort(dists, dim=-1, stable=True)[:, :, :K]
+    else:
+        sorted_indices = torch.argsort(dists, dim=-1)[:, :, :K]
     nearest_dists = torch.gather(dists, dim=-1, index=sorted_indices)
     
     epsilon = 1e-8
