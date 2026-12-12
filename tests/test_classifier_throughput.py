@@ -3,6 +3,7 @@ import csv
 import json
 import random
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -56,7 +57,7 @@ def test_classifier_cases(tmp_path, monkeypatch):
     def simulate(cmd, cwd, env, **kwargs):
         name = env["WANDB_NAME"]
         if name.startswith("otl"):
-            config = yaml.safe_load(bench.Path(cmd[cmd.index("--config") + 1]).read_text())
+            config = yaml.safe_load(Path(cmd[cmd.index("--config") + 1]).read_text())
             assert config["train"]["steps_per_epoch"] == 32
             assert config["data"]["device_normalize"] == ("device" in name)
         else:
@@ -65,7 +66,7 @@ def test_classifier_cases(tmp_path, monkeypatch):
         # A one-chip launch should never pass as a four-chip result.
         chips = 1 if name == "lookwhere-w4-device-b32" else 4
         data = {"perf/window_images": 22 * chips * batch, "perf/window_imgs_per_sec": 100}
-        bench.Path(env["SOFTWHERE_BENCHMARK_RESULT"]).write_text(json.dumps(data))
+        Path(env["SOFTWHERE_BENCHMARK_RESULT"]).write_text(json.dumps(data))
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(bench.subprocess, "run", simulate)
@@ -80,3 +81,66 @@ def test_classifier_report_keeps_models_separate():
              "lookwhere-w4-device-b32"]
     pairs = {(a, b) for a, b, _ in paired_cases({case: case for case in cases})}
     assert pairs == {(cases[0], cases[i]) for i in [1, 2, 3]} | {(cases[1], cases[2]), (cases[2], cases[3])}
+
+
+def test_finetune_measured_window_and_checkpoint(tmp_path, monkeypatch):
+    """Use the actual fine-tune loop with a tiny backbone and no downloads."""
+    for split in ("train", "val"):
+        for i in range(12 if split == "train" else 3):
+            folder = tmp_path / split / str(i % 2)
+            folder.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (28, 28), (25 * (i % 8), 40, 72)).save(folder / f"{i}.png")
+
+    monkeypatch.setenv("WANDB_MODE", "disabled")
+    monkeypatch.setenv("SOFTWHERE_XPROF_DIR", str(tmp_path / "profiles"))
+    monkeypatch.setenv("SOFTWHERE_XPROF_START_STEP", "1")
+    monkeypatch.setenv("SOFTWHERE_XPROF_STEPS", "1")
+    result = tmp_path / "metrics.json"
+    monkeypatch.setenv("SOFTWHERE_BENCHMARK_RESULT", str(result))
+    monkeypatch.setattr(lw.StepPerfTracker, "render_chart", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(lw, "DINOv2", lambda *_: torch.nn.Sequential(
+        torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten(), torch.nn.Linear(3, 2)))
+    weights = []
+    for mode in ["host", "device"]:
+        argv = ["finetune", "--image-folder", str(tmp_path), "--baseline-dinov2", "--num-classes", "2",
+                "--img-size", "28", "--device", "cpu", "--epochs", "1", "--steps-per-epoch", "5",
+                "--batch-size", "2", "--num-workers", "0", "--log-every", "0", "--no-xprof",
+                "--log-file", str(tmp_path / f"{mode}.txt")]
+        if mode == "device":
+            argv.append("--device-normalize")
+        monkeypatch.setattr(sys, "argv", argv)
+        lw.main()
+        data = json.loads(result.read_text())
+        assert data["perf/total_steps"] == 5
+        assert data["perf/window_images"] == 6
+        weights.append(torch.load(tmp_path / f"{mode}.pt", map_location="cpu", weights_only=True))
+    torch.testing.assert_close(*weights, rtol=0, atol=0)
+
+
+def test_tokenlearner_times_complete_optimizer_steps(tmp_path, monkeypatch):
+    for split in ("train", "val"):
+        for i in range(13 if split == "train" else 3):
+            folder = tmp_path / split / str(i % 2)
+            folder.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (34, 35), (i, 32, 40)).save(folder / f"{i}.png")
+    cfg = yaml.safe_load((bench.OTL / "configs/vit_b16_imagenette.yaml").read_text())
+    cfg["model"].update(img_size=32, patch_size=8, embed_dim=32, depth=2, num_heads=2,
+                        mlp_dim=64, tokenlearner_loc=1, num_tokens=4, num_classes=2)
+    cfg["data"].update(root=str(tmp_path), num_workers=0, device_normalize=True)
+    cfg["train"].update(epochs=1, batch_size=1, grad_accum_steps=2, steps_per_epoch=5)
+    cfg["wandb"]["log_freq"] = 0
+    path = tmp_path / "train.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    result = tmp_path / "metrics.json"
+    monkeypatch.setenv("WANDB_MODE", "disabled")
+    monkeypatch.setenv("SOFTWHERE_XPROF_START_STEP", "1")
+    monkeypatch.setenv("SOFTWHERE_XPROF_STEPS", "1")
+    monkeypatch.setenv("SOFTWHERE_BENCHMARK_RESULT", str(result))
+    monkeypatch.setattr(lw.StepPerfTracker, "render_chart", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(sys, "argv", ["train", "--config", str(path), "--device", "cpu",
+                                     "--output", str(tmp_path), "--no-xprof"])
+    otl.main()
+    metrics = json.loads(result.read_text())
+    assert metrics["perf/total_steps"] == 5
+    assert metrics["perf/window_images"] == 6
+    assert torch.load(tmp_path / "last.pt", weights_only=True)["global_step"] == 5
