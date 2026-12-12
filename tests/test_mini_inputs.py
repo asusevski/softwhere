@@ -1,4 +1,5 @@
 """Input caching must preserve mini E2E pixels, sampling and training behavior."""
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -49,3 +50,14 @@ def test_report_compares_matching_input_modes():
     assert list(paired_cases(rows)) == [
         ("e2e-eager-stream-b64", "e2e-eager-device-b64", "perf/window_imgs_per_sec"),
     ]
+
+
+def test_setup_metrics_in_benchmark_json(monkeypatch, tmp_path):
+    result = tmp_path / "case.json"
+    monkeypatch.setenv("SOFTWHERE_BENCHMARK_RESULT", str(result))
+    metrics = {"input/setup_s": 1.25, "input/setup_and_loop_s": 3.75}
+    with mini.XProfCapture("cpu", "mini", 1, enabled=False) as profiler:
+        profiler.log_to_wandb(None, extra_metrics=metrics)
+    payload = json.loads(result.read_text())
+    assert payload["input/setup_s"] == 1.25
+    assert payload["input/setup_and_loop_s"] == 3.75

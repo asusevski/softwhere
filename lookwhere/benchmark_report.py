@@ -50,14 +50,17 @@ def main():
             raise SystemExit("Enable W&B to publish the comparison")
         columns = ["baseline", "candidate", "metric", "baseline_img_s", "candidate_img_s",
                    "throughput_ratio", "baseline_wall_s", "candidate_wall_s"]
+        columns.extend(["baseline_setup_and_loop_s", "candidate_setup_and_loop_s"])
         table = wandb.Table(columns=columns)
         charts = {key: wandb.Table(columns=["baseline", "candidate", "baseline_chart", "candidate_chart"])
                   for key in CHARTS}
         for base, case, metric in pairs:
             names = [base["case"], case["case"]]
             before, after = float(base[metric]), float(case[metric])
+            totals = [float(row["input/setup_and_loop_s"]) if row.get("input/setup_and_loop_s") else None
+                      for row in (base, case)]
             table.add_data(*names, metric, before, after, after / before,
-                           float(base["perf/total_wall_s"]), float(case["perf/total_wall_s"]))
+                           float(base["perf/total_wall_s"]), float(case["perf/total_wall_s"]), *totals)
             for key, chart in charts.items():
                 paths = [next((directory / "profiles").glob(f"{name}_*/{key}.png"), None)
                          for name in names]

@@ -312,7 +312,7 @@ trying the remaining cases. Inspect the W&B group matching the directory name
 Training throughput uses synchronized boundaries after the profile window and
 at the last update. The default trace covers steps 15–24, leaving 50 measured
 updates. Keep the trace end before the last update when overriding XProf settings.
-The window includes input loading in mini E2E. Compare eager and compiled cases
+The window includes per-step input work in mini E2E. Compare eager and compiled cases
 at the same batch size. Larger batches see more examples in the same number of
 steps, so use the short runs for timing only.
 
@@ -323,6 +323,35 @@ across all budgets even at batch size 1. Evaluation wall time includes mask
 filtering and CPU scoring. Compare batch sizes in the same revision and check
 recall, since floating point rounding and ties in CPU ranking can change patch
 selection.
+
+### Mini E2E image loading
+
+`make exp6` uses `E2E_INPUT_MODE=auto`. On TPU, auto caches the fixed set of
+normalized RGB images if its FP32 payload is at most 2 GiB and the run draws
+at least twice as many examples as there are input paths. Other runs stream
+images. Set `E2E_INPUT_MODE=stream` to force the original loader or
+`E2E_INPUT_MODE=device` to opt into caching on any backend. The Python flag
+is `--input-mode auto|stream|device`. Explicit device mode bypasses both limits.
+
+The cache is per process and lasts for one run. The default 512 images at
+518×518 require 1.54 GiB of FP32 pixels. Allow space for one host staging
+buffer, device layout padding and training activations. No checkpoint format
+or on-disk dataset changes are needed. This path relies on the deterministic
+resize, center crop and normalization. Keep random augmentation outside the
+cache. Both modes draw the same CPU indices with replacement at every step.
+
+```bash
+# Matched eager and compiled pairs with separate output paths
+OMP_NUM_THREADS=4 make benchmark BENCH_ARGS="--tasks e2e --batches 64 8 --input-modes device stream"
+uv run --no-sync lookwhere/benchmark_report.py "$RESULT_DIR"  # use the printed path
+```
+
+For each batch size and execution mode, the report pairs device with stream.
+In W&B, check `resolved_input_mode`, `input/cache_gib`, `input/setup_s` and
+`input/setup_and_loop_s`. The last metric includes cache preparation, warmup,
+profiling, and all updates. It excludes model construction, chart rendering
+and artifact uploads. Use `perf/window_imgs_per_sec` for sustained training
+speed after setup and profiling, and `xprof/peak_hbm_gib` for actual peak HBM.
 
 ## Current Experiment Workflow
 

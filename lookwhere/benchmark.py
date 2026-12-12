@@ -14,7 +14,8 @@ FIELDS = [
     "case", "status", "device", "run_id", "perf/window_imgs_per_sec",
     "perf/overall_imgs_per_sec", "perf/total_wall_s", "perf/p50_step_ms",
     "perf/p95_step_ms", "xprof/duty_cycle_pct", "xprof/peak_hbm_gib",
-    "xprof/roofline_efficiency_pct",
+    "xprof/roofline_efficiency_pct", "input/cache_gib", "input/setup_s",
+    "input/setup_and_loop_s", "input/setup_and_loop_imgs_per_sec",
 ]
 
 

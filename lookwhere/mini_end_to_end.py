@@ -385,14 +385,14 @@ def main():
 
             # Include one-time decoding and transfer, exclude chart rendering and uploads.
             elapsed = time.perf_counter() - started
-            final_metrics.update({
+            input_metrics = {
                 "input/setup_s": setup_seconds,
                 "input/cache_gib": cache_bytes / 2**30,
                 "input/setup_and_loop_s": elapsed,
                 "input/setup_and_loop_imgs_per_sec": args.batch_size * args.steps / elapsed,
-            })
+            }
             print(f"input setup + loop: {elapsed:.3f}s")
-            xprof.log_to_wandb(run, perf_tracker=tracker, title=run_label)
+            xprof.log_to_wandb(run, perf_tracker=tracker, title=run_label, extra_metrics=input_metrics)
 
         if is_wandb_active(run):
             wandb.log(final_metrics)

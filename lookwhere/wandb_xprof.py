@@ -1218,11 +1218,12 @@ class XProfCapture:
         run: Any,
         perf_tracker: StepPerfTracker | None = None,
         title: str | None = None,
+        extra_metrics: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         """Parse captured profile, render charts, save summary JSON, and log to W&B."""
         self._stop_profiler()
         chart_title = title or self.run_name
-        metrics: dict[str, Any] = {}
+        metrics: dict[str, Any] = dict(extra_metrics or {})
         media: dict[str, Any] = {}
 
         if perf_tracker is not None:
