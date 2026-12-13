@@ -1,4 +1,4 @@
-"""Offline fresh-head sweep, using independently gathered bootstrap draws."""
+"""Offline Stage 2 sweeps, using independently gathered bootstrap draws."""
 
 import hashlib
 import json
@@ -52,14 +52,14 @@ def runs(monkeypatch):
     return {f"s{s}r{seed}": _run(s, seed) for seed in (42, 43) for s in (2, 4, 8)}
 
 
-def _direct(seed, a, b, counts):
+def _direct(seed, a, b, counts, *, family=4):
     counts = np.asarray(counts)
     rng = torch.Generator(device="cpu").manual_seed(seed)
     ix = torch.randint(len(counts), (21000, len(counts)), generator=rng).numpy()
     ix = ix[counts[ix].sum(1) > 0][:20000]
     diff = np.subtract(a, b)
     draws = 100 * diff[ix].sum(1) / counts[ix].sum(1)
-    lo, hi = np.percentile(draws, [0.625, 99.375])
+    lo, hi = np.percentile(draws, [2.5/family, 100 - 2.5/family])
     return dict(gain_pp=100*diff.sum()/counts.sum(), low_pp=lo, high_pp=hi)
 
 
@@ -157,3 +157,97 @@ def test_invalid_job_or_metrics(runs, problem):
         run["history"][0]["ade_small_recall_pct"] = 0.0
     with pytest.raises(ValueError):
         stats.compare(runs)
+
+
+_WEIGHTS = {"k0": 0.0, "k01": 0.1, "k05": 0.5, "k1": 1.0, "k2": 2.0}
+
+
+@pytest.fixture
+def kl_runs(monkeypatch):
+    monkeypatch.setitem(stats._PROTOCOL, "val_count", 11)
+    monkeypatch.setattr(stats, "_ADE_IMAGES", 10)
+    result = {}
+    for seed in (42, 43):
+        for i, (arm, weight) in enumerate(_WEIGHTS.items(), 1):
+            # Vary the synthetic predictions while keeping the warm-start
+            # metadata identical. Warm starts store only final ADE rows.
+            job = result[f"{arm}r{seed}"] = _run(2*i, seed)
+            c = job["config"]
+            del c["initial_head_sha256"], c["head_init"]
+            c.update(foveas=4, map_weight=weight, head_sha256="e"*64)
+            for key in stats.DIAGNOSTIC_FIELDS:
+                del job["ade"][key], job["final"][f"final/ade_{key}"]
+                for row in job["history"]:
+                    del row[f"ade_{key}"]
+            for row in job["history"]:
+                row.update(kl=0.8/row["epoch"], grad_norm=i + row["epoch"]/10)
+    return result
+
+
+def test_kl_cli_all_contrasts_and_descriptive_trajectories(kl_runs, tmp_path, monkeypatch, capsys):
+    for job, run in kl_runs.items():
+        (tmp_path/job).mkdir()
+        (tmp_path/job/"metrics.json").write_text(json.dumps(run))
+    for task in ("hr", "ade"):
+        (tmp_path/task).mkdir()
+        (tmp_path/task/"metrics.json").write_text("unrelated transfer evaluation")
+    monkeypatch.setattr(sys, "argv", ["stage2_sweep_stats.py", str(tmp_path), "kl"])
+    stats.main()
+    out = json.loads(capsys.readouterr().out)
+    assert out["mode"] == "kl" and set(out["jobs"]) == set(kl_runs)
+    assert out["bootstrap_draws"] == 20000 and out["family_size"] == 8 and out["interval_pct"] == 99.375
+    assert out["data"]["head_sha256"] == "e"*64
+    assert out["data"]["nms_crowded_recall_pct"] == pytest.approx(100*11/14)
+    for seed in (42, 43):
+        contrasts = out["seeds"][str(seed)]["contrasts"]
+        baseline = kl_runs[f"k1r{seed}"]
+        assert len(contrasts) == 8
+        for arm, weight in _WEIGHTS.items():
+            name = f"{arm}r{seed}"
+            run, job = kl_runs[name], out["jobs"][name]
+            assert job["history"] == run["history"] and job["map_weight"] == weight
+            assert job["grad_norm"] == run["history"][-1]["grad_norm"]
+            assert job["unweighted_kl"] == 0.8/3
+            ade = run["ade"]
+            assert job["ade_crowded_recall_pct"] == pytest.approx(100*sum(ade["hits"][4:6])/14)
+            if arm == "k1":
+                continue
+            assert contrasts[f"val_top1/{arm}-k1"] == pytest.approx(
+                _direct(seed, run["val_hits"], baseline["val_hits"], [1]*11, family=8))
+            assert contrasts[f"ade_small_recall/{arm}-k1"] == pytest.approx(
+                _direct(seed, ade["hits"], baseline["ade"]["hits"], ade["totals"], family=8))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("seed", 42), ("foveas", 8), ("map_weight", 0.1), ("map_weight", False), ("map_weight", 1e-12),
+    ("head_init", "fresh_v10_conv"), ("initial_head_sha256", "e"*64), ("head_sha256", "f"*64),
+    ("train_sha256", "9"*64), ("checkpoint_sha256", "f"*64), ("nms_distance", 1),
+    ("weight_decay", 0.001), ("additional_setting", 9),
+])
+def test_kl_mismatched_config(kl_runs, field, value):
+    kl_runs["k0r43"]["config"][field] = value
+    with pytest.raises(ValueError):
+        stats.compare(kl_runs, "kl")
+
+
+@pytest.mark.parametrize("problem", ["missing", "duplicate", "nms", "norm", "kl", "same_hash", "fresh"])
+def test_kl_inconsistent_evidence(kl_runs, problem):
+    run = kl_runs["k05r42"]
+    if problem == "missing":
+        del kl_runs["k1r43"]
+    elif problem == "duplicate":
+        run["checkpoint_sha256"] = kl_runs["k1r42"]["checkpoint_sha256"]
+    elif problem == "nms":
+        run["ade"]["nms_hits"][1:3] = [1, 3]
+    elif problem == "norm":
+        run["history"][1]["grad_norm"] = -1
+    elif problem == "kl":
+        run["history"][0]["kl"] = float("nan")
+    elif problem == "same_hash":
+        for r in kl_runs.values():
+            r["config"]["head_sha256"] = r["config"]["checkpoint_sha256"]
+    elif problem == "fresh":
+        for r in kl_runs.values():
+            r["config"]["head_init"] = "fresh_v10_conv"
+    with pytest.raises(ValueError):
+        stats.compare(kl_runs, "kl")

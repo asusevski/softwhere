@@ -1199,6 +1199,51 @@ images with no eligible regions. The per-map quota changes with width,
 so overlap alone cannot establish collapse. Check crowded-image recall
 and transfer to a common frozen extractor before selecting a width.
 
+### Teacher KL weight at fixed width
+
+Use the same warm-started four-map head across five weights. The objective
+is classification cross-entropy plus `--map-weight` times spatial teacher
+KL. The default weight is 1. A zero weight keeps the classification path
+through the selector. Log unweighted KL and the gradient norm before clipping.
+
+```bash
+set -e
+out=personal/teacher-kl
+mkdir "$out"
+export SOFTWHERE_BACKEND=tpu WANDB_GROUP=teacher-kl SOFTWHERE_XPROF=1
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+sources=()
+for key in k0r42 k01r42 k05r42 k1r42 k2r42 k2r43 k1r43 k05r43 k01r43 k0r43; do
+  case "${key%r*}" in
+    k0) w=0 ;;
+    k01) w=0.1 ;;
+    k05) w=0.5 ;;
+    k1) w=1 ;;
+    k2) w=2 ;;
+  esac
+  ./tpu/run_tpu_dist.sh lookwhere/stage2_train.py --arm fixed \
+    --map-weight "$w" --seed "${key: -2}" --output "$out/$key" \
+    --epochs 3 --lr 3e-5 --batch-size 16 --workers 4
+  sources+=(--stage2-source "$key=$out/$key")
+done
+for task in hr ade; do
+  ./tpu/run_tpu_dist.sh lookwhere/transfer_eval.py --task "$task" \
+    --shard-dir "$HOME/softwhere/$out/$task-shards" \
+    --output "$out/$task" "${sources[@]}" --distances 2 --budgets 72 \
+    --seed 42 --batch-size 16 --workers 4 --score-threads 8
+done
+uv run --no-sync python lookwhere/stage2_sweep_stats.py "$out" kl > "$out/comparison.json"
+uv run --no-sync python lookwhere/stage2_transfer_stats.py "$out" > "$out/transfer-comparison.json"
+uv run --no-sync python lookwhere/stage2_sweep_plot.py "$out" kl
+```
+
+Keep the output directory on durable storage. The optional `--shard-dir`
+points at a new directory on storage shared by the processes on one host.
+Only temporary feature banks and partial score files go there. The runner
+removes the files it created and the empty shard directory after successful
+scoring. If the run fails, inspect the remaining files before retrying with
+fresh paths. Leave the flag out to store shards with the reports.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:

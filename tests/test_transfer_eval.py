@@ -11,6 +11,20 @@ from device_utils import init_distributed
 import transfer_eval as te
 
 
+def test_separate_transient_shards_never_reuse_a_directory(tmp_path):
+    output = tmp_path / "persistent"
+    scratch = tmp_path / "scratch"
+    main = SimpleNamespace(enabled=True, is_main=True)
+    assert te._shard_directory(output, None, main) == output
+    with pytest.raises(ValueError, match="distributed"):
+        te._shard_directory(output, scratch, SimpleNamespace(enabled=False))
+    assert te._shard_directory(output, scratch, main) == scratch
+    assert scratch.is_dir()
+    assert te._shard_directory(output, scratch, SimpleNamespace(enabled=True, is_main=False)) == scratch
+    with pytest.raises(FileExistsError):
+        te._shard_directory(output, scratch, main)
+
+
 def test_stage2_sources_and_distances():
     cli = ["--task", "hr", "--output", "out"]
     sources = ["--stage2-source", "f42=a", "--stage2-source", "f43=b"]
