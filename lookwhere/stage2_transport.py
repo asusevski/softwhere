@@ -14,7 +14,8 @@ from image_transport import ImageTransport, bf16_transform, byte_transform
 from softwhere_experiment_utils import DEFAULT_HIGH_RES
 from stage2_probe import paired_forward
 from stage2_transition import (
-    check_replay, measure, pad_images, parse_args as parse_replay, prepare_replay, replay_parser, save_replay,
+    check_replay, configure_nms, measure, pad_images, parse_args as parse_replay, prepare_replay,
+    replay_parser, save_replay,
 )
 from stage2_transition_stats import summarize
 from wandb_xprof import (
@@ -164,18 +165,17 @@ def evaluate(args, ctx):
     if len(val) < WARMUP + PROFILE_STEPS or len(masks) < WARMUP:
         raise ValueError("Insufficient data for warmup and profiling")
 
-    model.native_nms = args.native_nms
+    suffix = configure_nms(args, model, config)
     transport = configure_transport(args.transport, ctx, val, masks)
     batch_bytes = args.batch_size * 3 * DEFAULT_HIGH_RES**2 * transport.dtype.itemsize
     config.update(transport=args.transport, repeat=args.repeat, batch_bytes=batch_bytes, warmup_steps=WARMUP)
-    # Preserve the original FP32 and byte protocol configuration by default.
-    if args.native_nms:
-        config["native_nms"] = True
-    suffix = "-native" if args.native_nms else ""
     name = f"transport-{args.transport}{suffix}-{args.repeat}"
     with init_wandb_run(name=name, job_type="transport", device=ctx.device, config=config,
                         tags=["imagenette", "ade20k", args.transport], enabled=ctx.is_main) as run:
         result = benchmark(model, val, masks, ctx, transport, batch_bytes)
+        if args.compile and ctx.is_main:
+            # Include the two warmups, exclude the separate diagnostic pass.
+            result["nms_counters"] = model.compiled_nms.counters()
         result["reference_drift"] = check_measurements(source, ref, result, transport=args.transport)
         profile, tracker = diagnose(model, val, ctx, transport, name)
         if ctx.is_main:
@@ -187,10 +187,9 @@ def evaluate(args, ctx):
 
 
 def parse_args(argv=None):
-    parser = replay_parser(__doc__)
+    parser = replay_parser(__doc__, nms=True)
     parser.add_argument("--reference", type=Path, required=True, help="Original replay metrics.json")
     parser.add_argument("--transport", choices=("fp32", "uint8", "bf16"), required=True)
-    parser.add_argument("--native-nms", action="store_true", help="Select ordered patches directly on device")
     parser.add_argument("--repeat", type=int, choices=(1, 2), required=True)
     return parse_replay(argv, parser=parser)
 

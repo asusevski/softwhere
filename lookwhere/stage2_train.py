@@ -44,9 +44,12 @@ def parse_args(argv=None):
     parser.add_argument("--foveas", type=int, choices=(2, 4, 8), default=4)
     parser.add_argument("--native-nms", action="store_true",
                         help="Select patches on the score device during training and evaluation")
+    parser.add_argument("--compile", action="store_true", help="Compile only the --native-nms selector")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=16, help="Per replica")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--profile-after-training", action="store_true",
+                        help="Time unprofiled epochs, then trace a disposable replay after saving weights")
     parser.add_argument("--lr", type=float, default=3e-5)
     parser.add_argument("--map-weight", type=float, default=1.0,
                         help="Weight on spatial KL in CE + weight * KL (0 trains with CE alone)")
@@ -55,6 +58,8 @@ def parse_args(argv=None):
     parser.add_argument("--final-grid", type=int, choices=(18, 37),
                         help="Branch from progressive epoch two. Validation always uses grid 37.")
     args = parser.parse_args(argv)
+    if args.compile and not args.native_nms:
+        parser.error("--compile requires --native-nms")
     if args.final_grid is not None:
         if args.resume is None or args.arm != "progressive" or args.epochs != 3:
             parser.error("--final-grid requires --resume, --arm progressive and --epochs 3")
@@ -115,10 +120,12 @@ def _check_branch(state, config, model, optimizer, scaler, ctx):
     if not isinstance(state, dict) or set(state) != required:
         raise ValueError("Expected a complete Stage 2 resume checkpoint")
     source = {k: v for k, v in config.items() if k not in ("final_grid", "resume_sha256")}
-    # Only a last-epoch branch may switch an original CPU-NMS checkpoint
-    # to native selection. Keep the new execution policy in the run config.
-    if source.get("native_nms") is True and "native_nms" not in state["config"]:
-        del source["native_nms"]
+    # Only a final-epoch branch may opt into native or compiled NMS from
+    # a parent without that flag. Keep both flags in the new run config.
+    if source.get("native_nms") is True:
+        for flag in ("native_nms", "compile"):
+            if source.get(flag) is True and flag not in state["config"]:
+                del source[flag]
     # JSON also distinguishes False from 0 and 1.0 from 1 in these scalar configs.
     if (type(config["final_grid"]) is not int or config["final_grid"] not in (18, 37)
             or source["arm"] != "progressive" or source["epochs"] != 3
@@ -195,15 +202,21 @@ def restore(path, config, model, optimizer, scaler, ctx):
 
 
 def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile, *,
-                map_weight=1.0):
+                map_weight=1.0, diagnostic_steps=None, benchmark=False):
     net.train()
     loader.sampler.set_epoch(epoch)
     batch = loader.batch_size * ctx.world_size
+    steps = diagnostic_steps or len(loader)
+    if benchmark and ctx.enabled:
+        dist.barrier()
     synchronize(ctx.device)
     start = time.perf_counter()
     iterator = iter(loader)
     totals = torch.zeros(3, device=ctx.device)
-    for i in range(len(loader)):
+    for i in range(steps):
+        if benchmark and i == 3:
+            synchronize(ctx.device)
+            warm_start = time.perf_counter()
         step = epoch * len(loader) + i
         tracker.start_step()
         with profile.step_context(len(tracker.step_indices), label="stage2_step"):
@@ -234,9 +247,11 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
                 scaler.update()
             scores = torch.stack((ce.detach(), kl.detach(), norm.detach())).float()
             totals += scores
-        report = i % 25 == 0 or i + 1 == len(loader)
+        report = i % 25 == 0 or i + 1 == steps
         perf = tracker.end_step(step, batch, force_sync=report)
-        if report:
+        if benchmark and i == 0:
+            cold = time.perf_counter() - start
+        if report and diagnostic_steps is None:
             ce_v, kl_v, norm_v = (all_reduce_sum(scores) / ctx.world_size).cpu().tolist()
             if not all(math.isfinite(x) for x in (ce_v, kl_v, norm_v)):
                 raise ValueError(f"Non-finite training metrics at update {step + 1}")
@@ -246,13 +261,25 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
                 if is_wandb_active(run):
                     run.log({"updates": step + 1, "train/grid": resolution, "train/ce": ce_v,
                              "train/kl": kl_v, "train/grad_norm": norm_v, **perf})
-    averages = (all_reduce_sum(totals) / (len(loader) * ctx.world_size)).cpu().tolist()
+    averages = (all_reduce_sum(totals) / (steps * ctx.world_size)).cpu().tolist()
     if not all(math.isfinite(x) for x in averages):
         raise ValueError("Non-finite epoch metrics")
-    seconds = time.perf_counter() - start
+    end = time.perf_counter()
+    seconds = end - start
+    extra = {}
+    if benchmark:
+        # A slow worker sets the pace. Reduce only after closing the timed window.
+        times = torch.zeros(ctx.world_size, 3)
+        times[ctx.rank] = torch.tensor([seconds, cold, end - warm_start])
+        times = all_reduce_sum(times.to(ctx.device)).cpu()
+        if not torch.isfinite(times).all() or not (times > 0).all():
+            raise ValueError("Incomplete training timing on one or more ranks")
+        seconds, cold, warm = times.amax(0).tolist()
+        extra = dict(first_batch_seconds=cold, warm_seconds=warm,
+                     warm_draws_per_second=(steps - 3) * batch / warm)
     return dict(epoch=epoch + 1, resolution=resolution, train_seconds=seconds,
-                draws_per_second=batch * len(loader) / seconds, ce=averages[0],
-                kl=averages[1], grad_norm=averages[2])
+                draws_per_second=batch * steps / seconds, ce=averages[0],
+                kl=averages[1], grad_norm=averages[2], **extra)
 
 
 def fit(args, ctx, model, train, val, config, run, name):
@@ -267,15 +294,18 @@ def fit(args, ctx, model, train, val, config, run, name):
         raise ValueError("Final grid must match the recorded branch config")
     history = restore(args.resume, config, model, optimizer, scaler, ctx)
     first = len(history)
+    separate = args.profile_after_training
+    if separate and len(train) < 8:
+        raise ValueError("Separate profiling needs three warmup and five active training batches")
     tracker = StepPerfTracker(device=ctx.device, warmup_steps=3, sync_every=25)
     profile = XProfCapture(device=ctx.device, run_name=name, start_step=3,
                            total_steps=(args.epochs - first) * len(train),
-                           enabled=None if ctx.is_main and len(train) > 3 else False)
+                           enabled=None if ctx.is_main and len(train) > 3 and not separate else False)
     with profile:
         for epoch in range(first, args.epochs):
             resolution = args.final_grid or resolution_at(args.arm, epoch, args.epochs)
             row = train_epoch(net, train, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile,
-                              map_weight=config.get("map_weight", 1.0))
+                              map_weight=config.get("map_weight", 1.0), benchmark=separate)
             started = time.perf_counter()
             val_hits = validate(model, val, ctx)
             ade = evaluate_recall(model, ctx, args.ade_root, args.batch_size, args.workers, k=config["k"])
@@ -303,6 +333,20 @@ def fit(args, ctx, model, train, val, config, run, name):
             if ctx.enabled:
                 dist.barrier()
 
+    nms_counters = model.compiled_nms.counters() if args.compile and ctx.is_main else None
+    if separate:
+        # Trace the same optimizer and collective path on every rank. None of these
+        # eight diagnostic steps contribute to the checkpoint, epoch log or rates.
+        profile = XProfCapture(device=ctx.device, run_name=name, start_step=3, active_steps=5,
+                               total_steps=8, enabled=None if ctx.is_main else False)
+        diagnostic = StepPerfTracker(device=ctx.device, warmup_steps=3)
+        with profile:
+            train_epoch(net, train, epoch, resolution, optimizer, scaler, ctx, None, diagnostic, profile,
+                        map_weight=config.get("map_weight", 1.0), diagnostic_steps=8)
+        saved = load_state_dict_cpu(args.output / "weights.pt")
+        for part in PARTS:
+            getattr(model, part).load_state_dict(saved[part])
+        model.eval()
     if not ctx.is_main:
         return
     timed = history[first:] if args.final_grid is not None else history
@@ -327,6 +371,10 @@ def fit(args, ctx, model, train, val, config, run, name):
     metrics = dict(config=config, history=history, val_hits=val_hits, ade=ade, final=final,
                    checkpoint_sha256=fingerprint(weights_path), first_epoch=first,
                    wandb_url=run.url if is_wandb_active(run) else None)
+    if nms_counters is not None:
+        metrics["nms_counters"] = nms_counters
+    if separate:
+        metrics["profile_after_training"] = True
     path = args.output / "metrics.json"
     path.write_text(json.dumps(metrics, allow_nan=False, indent=2) + "\n")
     print(f"Saved {path} {final}", flush=True)
@@ -368,6 +416,9 @@ def train_stage2(args, ctx):
     if args.native_nms:
         config["native_nms"] = True
         name += "-native-nms"
+    if args.compile:
+        config["compile"] = True
+        name += "-compiled"
     with init_wandb_run(name=name, job_type="stage2", device=ctx.device, config=config,
                         tags=["imagenette", "curriculum", args.arm], enabled=ctx.is_main) as run:
         if args.fresh_head:
@@ -376,6 +427,7 @@ def train_stage2(args, ctx):
             model = Stage2Model(args.checkpoint, args.head, ctx.device, len(info["classes"]), k=config["k"])
         if args.native_nms:
             model.native_nms = True
+            model.compile_nms = args.compile
         fit(args, ctx, model, train, val, config, run, name)
 
 

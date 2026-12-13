@@ -10,7 +10,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from modeling import LookWhereDownstream, TokenLearnerSelectorHead
-from patch_selection import select_per_map_nms_batched, select_per_map_nms_native
+from patch_selection import CompiledNMS, native_selector, select_per_map_nms_batched
 from softwhere_experiment_utils import DEFAULT_HIGH_RES
 from swap_features import _centers
 from transfer_features import _GRID
@@ -90,12 +90,16 @@ class Stage2Transfer(nn.Module):
     """Use one original MLP selector backbone, prefix and extractor for every policy."""
 
     def __init__(self, checkpoint: Path, sources: dict[str, Path], device: torch.device,
-                 distances: tuple[int, ...], *, native_nms=False):
+                 distances: tuple[int, ...], *, native_nms=False, compile_nms=False):
         super().__init__()
         if not sources:
             raise ValueError("Expected at least one Stage 2 source")
+        if compile_nms and not native_nms:
+            raise ValueError("compile_nms requires native_nms")
         self.labels = tuple(sources)
         self.native_nms = native_nms
+        self.compile_nms = compile_nms
+        self.compiled_nms = CompiledNMS()
         self.distances = tuple(distances)
         self.methods = methods(self.labels, self.distances)
         digest = _sha256(checkpoint)
@@ -143,7 +147,7 @@ class Stage2Transfer(nn.Module):
             ):
                 raise ValueError("Expected FP32 selector prefix and 37x37 maps")
             if self.native_nms:
-                select = select_per_map_nms_native
+                select = native_selector(self)
                 teacher, *students = maps
                 finite = torch.isfinite(torch.cat(maps, dim=1)).all()
             else:

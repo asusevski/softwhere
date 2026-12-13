@@ -1,5 +1,7 @@
 """Check the native selection and transfer kernels on each chip before a full run."""
 
+import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -10,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "lookwhere")]
 
 from device_utils import cleanup_distributed, init_distributed, synchronize
-from patch_selection import select_per_map_nms_batched, select_per_map_nms_native
+from patch_selection import CompiledNMS, select_per_map_nms_batched, select_per_map_nms_native
 from transfer_scores import score_transfer
 
 
@@ -21,23 +23,52 @@ def check_search(task, x, labels, split, device):
     torch.testing.assert_close(observed["labels"], reference["labels"], rtol=0, atol=0)
 
 
-def check_kernels(ctx):
+def check_kernels(ctx, *, compile_nms=False):
     rng = torch.Generator().manual_seed(42 + ctx.rank)
-    for grid, k in ((4, 16), (37, 72)):
+    select = CompiledNMS() if compile_nms else select_per_map_nms_native
+    # Exercise both transfer controls as well as the paired replay and training shapes.
+    cases = [(4, 16, 4, 2)]
+    if compile_nms:
+        cases.extend([(37, 72, 1, 1), (37, 72, 1, 2)])
+    cases.append((37, 72, 4, 2))
+    for grid, k, width, distance in cases:
         # Include a flat map and repeated scores. The small grid forces fallback.
-        maps = torch.randint(16, (16, 4, grid * grid), generator=rng).float()
+        maps = torch.randint(16, (16, width, grid * grid), generator=rng).float()
         maps[0].zero_()
-        expected = select_per_map_nms_batched(maps, k, grid)
+        if compile_nms:
+            # A one-ULP FP32 advantage must beat the lower flat ID even on TPU.
+            maps[1].fill_(1.0)
+            maps[1, 0, -1] += torch.finfo(maps.dtype).eps
+        expected = select_per_map_nms_batched(maps, k, grid, distance)
         scores = maps.to(ctx.device)
-        actual = select_per_map_nms_native(scores, k, grid)
+        actual = select_per_map_nms_native(scores, k, grid, distance)
         assert actual.device == scores.device
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        if compile_nms:
+            synchronize(ctx.device)
+            start = time.perf_counter()
+            actual = select(scores, k, grid, distance)
+            synchronize(ctx.device)
+            cold = time.perf_counter() - start
+            assert actual.device == scores.device
+            torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+            # Reuse the graph with changed values, including different tied winners.
+            changed = maps.flip(-1)
+            actual = select(changed.to(ctx.device), k, grid, distance)
+            expected = select_per_map_nms_batched(changed, k, grid, distance)
+            torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+            print(f"rank={ctx.rank} grid={grid} k={k} maps={width} d={distance} "
+                  f"compiled NMS first call seconds={cold:.3f}", flush=True)
     synchronize(ctx.device)
     start = time.perf_counter()
     for _ in range(5):
-        select_per_map_nms_native(scores, k, grid)
+        select(scores, k, grid, distance)
     synchronize(ctx.device)
-    print(f"rank={ctx.rank} NMS warm ms={(time.perf_counter() - start)*200:.2f}", flush=True)
+    elapsed = time.perf_counter() - start
+    label = "compiled NMS" if compile_nms else "NMS"
+    print(f"rank={ctx.rank} {label} warm ms={elapsed*200:.2f}", flush=True)
+    if compile_nms:
+        print(f"rank={ctx.rank} nms_counters={json.dumps(select.counters())}", flush=True)
 
     # Each HR query has exactly three identical peers. Removing self breaks
     # the two-vs-two class tie. The last query chunk is deliberately short.
@@ -56,8 +87,14 @@ def check_kernels(ctx):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native-nms", action="store_true", help="Explicitly select the default native NMS")
+    parser.add_argument("--compile", action="store_true", help="Also verify compiled --native-nms")
+    args = parser.parse_args()
+    if args.compile and not args.native_nms:
+        parser.error("--compile requires --native-nms")
     context = init_distributed()
     try:
-        check_kernels(context)
+        check_kernels(context, compile_nms=args.compile)
     finally:
         cleanup_distributed()
