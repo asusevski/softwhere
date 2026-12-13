@@ -7,7 +7,7 @@ from contextlib import nullcontext
 import torch
 
 from device_utils import all_reduce_sum, amp_autocast
-from sparsity_scores import COVERAGE_SOURCES, QUOTA_SOURCES, SPARSITY_SOURCES
+from sparsity_scores import COVERAGE_SOURCES, QUOTA_SOURCES, SPARSITY_SOURCES, TASK_GRADIENT_SOURCES
 import stage2_recall as recall
 from transfer_features import _GRID
 
@@ -19,7 +19,7 @@ _QUOTA = ("pre_teacher_hits", "quota_teacher_hits", "quota_unique", "retained_te
 
 
 def _study_heads(policies):
-    for labels in (SPARSITY_SOURCES, COVERAGE_SOURCES, QUOTA_SOURCES):
+    for labels in (SPARSITY_SOURCES, COVERAGE_SOURCES, QUOTA_SOURCES, TASK_GRADIENT_SOURCES):
         heads = {f"{label}_d2": label for label in labels}
         if len(policies) == len(_CONTROLS) + len(heads) and set(policies) == {*_CONTROLS, *heads}:
             return heads

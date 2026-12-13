@@ -35,6 +35,12 @@ HERE = Path(__file__).resolve().parent
 PARTS = ("head", "extractor", "classifier")
 
 
+def _fixed_pilot(args):
+    return (args.arm == "fixed" and args.epochs == 3 and not args.fresh_head and args.foveas == 4
+            and not args.native_nms and args.transport != "bf16" and args.map_weight == 1.0
+            and args.final_grid is None)
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arm", required=True, choices=["fixed", "progressive"])
@@ -59,6 +65,8 @@ def parse_args(argv=None):
     parser.add_argument("--lr", type=float, default=3e-5)
     parser.add_argument("--map-weight", type=float, default=1.0,
                         help="Weight on spatial KL in CE + weight * KL (0 trains with CE alone)")
+    parser.add_argument("--stop-task-gradient", action="store_true",
+                        help="Train the selector head from map KL alone while CE trains the extractor and classifier")
     parser.add_argument("--coverage-weight", type=float, choices=(0.0, 0.1), default=0.0,
                         help="Add teacher-peak coverage KL to the fixed, warm FP32 training objective")
     parser.add_argument("--coverage-assignment", choices=("rank", "spatial"),
@@ -74,11 +82,11 @@ def parse_args(argv=None):
         parser.error("--compile requires --native-nms")
     if args.coverage_assignment is not None and not args.coverage_weight:
         parser.error("--coverage-assignment requires --coverage-weight 0.1")
-    if args.coverage_weight and (
-            args.arm != "fixed" or args.epochs != 3 or args.fresh_head or args.foveas != 4
-            or args.native_nms or args.transport == "bf16" or args.map_weight != 1.0
-            or args.final_grid is not None):
-        parser.error("--coverage-weight 0.1 requires three fixed epochs, a warm four-map head, "
+    if args.stop_task_gradient and args.coverage_weight:
+        parser.error("--stop-task-gradient cannot be combined with teacher-peak coverage")
+    if (args.coverage_weight or args.stop_task_gradient) and not _fixed_pilot(args):
+        option = "--stop-task-gradient" if args.stop_task_gradient else "--coverage-weight 0.1"
+        parser.error(f"{option} requires three fixed epochs, a warm four-map head, "
                      "FP32 transport, host NMS and --map-weight 1")
     if args.final_grid is not None:
         if args.resume is None or args.arm != "progressive" or args.epochs != 3:
@@ -136,6 +144,8 @@ def validate(model, loader, ctx):
 
 def _resume_config(config):
     """Treat a pre-transport checkpoint as FP32 only when both new fields are absent."""
+    if "stop_task_gradient" in config and config["stop_task_gradient"] is not True:
+        raise ValueError("Invalid Stage 2 stop_task_gradient")
     if "transport" not in config and "batch_bytes" not in config and "batch_size" in config:
         return dict(config, transport="fp32", batch_bytes=training_batch_bytes("fp32", config["batch_size"]))
     return config
@@ -235,7 +245,7 @@ def restore(path, config, model, optimizer, scaler, ctx):
 
 def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile, *,
                 map_weight=1.0, coverage_weight=0.0, coverage_assignment=None, diagnostic_steps=None,
-                benchmark=False, transport=None):
+                benchmark=False, transport=None, grad_head=None):
     if coverage_assignment is not None and coverage_weight != 0.1:
         raise ValueError("Quota assignment requires coverage weight 0.1")
     net.train()
@@ -249,7 +259,12 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
     synchronize(ctx.device)
     start = time.perf_counter()
     iterator = iter(loader)
-    totals = torch.zeros(4 if coverage_weight else 3, device=ctx.device)
+    fields = []
+    if coverage_weight:
+        fields.append("coverage_kl")
+    if grad_head is not None:
+        fields.append("head_grad_norm")
+    totals = torch.zeros(3 + len(fields), device=ctx.device)
     for i in range(steps):
         if benchmark and i == 3:
             synchronize(ctx.device)
@@ -291,12 +306,19 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
                               if p.requires_grad and p.grad is None]
                     if unused:
                         raise RuntimeError(f"Missing Stage 2 gradients: {unused}")
+                if grad_head is not None:
+                    # DDP has reduced gradients. Measure without rescaling the head
+                    # separately or changing the single global clipping operation.
+                    head_norm = torch.nn.utils.get_total_norm(
+                        [p.grad for p in grad_head.parameters() if p.grad is not None])
                 norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
                 scaler.step(optimizer)
                 scaler.update()
             metrics = (ce.detach(), kl.detach(), norm.detach())
             if coverage_weight:
                 metrics += (peak_kl.detach(),)
+            if grad_head is not None:
+                metrics += (head_norm.detach(),)
             scores = torch.stack(metrics).float()
             totals += scores
         report = i % 25 == 0 or i + 1 == steps
@@ -309,12 +331,12 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
                 raise ValueError(f"Non-finite training metrics at update {step + 1}")
             if ctx.is_main:
                 ce_v, kl_v, norm_v = values[:3]
-                extra_log = f" coverage_kl={values[3]:.5f}" if coverage_weight else ""
+                logged = dict(zip(fields, values[3:], strict=True))
+                extra_log = "".join(f" {key}={value:.5f}" for key, value in logged.items())
                 print(f"update={step + 1} grid={resolution} ce={ce_v:.5f} kl={kl_v:.5f} "
                       f"norm={norm_v:.4f}{extra_log}", flush=True)
                 if is_wandb_active(run):
-                    if coverage_weight:
-                        perf["train/coverage_kl"] = values[3]
+                    perf.update({f"train/{key}": value for key, value in logged.items()})
                     # W&B uses train/step as the shared x-axis for train/* and step timings.
                     run.log({"updates": step + 1, "train/step": step + 1,
                              "train/grid": resolution, "train/ce": ce_v,
@@ -335,8 +357,7 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
         seconds, cold, warm = times.amax(0).tolist()
         extra = dict(first_batch_seconds=cold, warm_seconds=warm,
                      warm_draws_per_second=(steps - 3) * batch / warm)
-    if coverage_weight:
-        extra["coverage_kl"] = averages[3]
+    extra.update(zip(fields, averages[3:], strict=True))
     return dict(epoch=epoch + 1, resolution=resolution, train_seconds=seconds,
                 draws_per_second=batch * steps / seconds, ce=averages[0],
                 kl=averages[1], grad_norm=averages[2], **extra)
@@ -404,6 +425,7 @@ def fit(args, ctx, model, train, val, config, run, name):
     if "transport" in config:
         transport = ImageTransport(config["transport"], ctx.device)
         transport.verify()
+    model.stop_task_gradient = config.get("stop_task_gradient", False)
     optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
                                   lr=args.lr, weight_decay=config["weight_decay"])
     scaler = make_grad_scaler(ctx.device)
@@ -422,6 +444,9 @@ def fit(args, ctx, model, train, val, config, run, name):
     objective = dict(map_weight=config.get("map_weight", 1.0),
                      coverage_weight=config.get("coverage_weight", 0.0),
                      coverage_assignment=config.get("coverage_assignment"))
+    # Instrument both matched FP32 arms, keeping legacy and coverage rows unchanged.
+    if transport is not None and _fixed_pilot(args) and not args.coverage_weight:
+        objective["grad_head"] = model.head
     if separate and len(train) < 8:
         raise ValueError("Separate profiling needs three warmup and five active training batches")
     tracker = StepPerfTracker(device=ctx.device, warmup_steps=3, sync_every=25)
@@ -534,9 +559,13 @@ def train_stage2(args, ctx):
                   checkpoint_sha256=fingerprint(args.checkpoint))
     name = f"stage2-{args.arm}-seed{args.seed}-lambda{args.map_weight:g}"
     # Preserve legacy config and inputs unless explicitly selecting a new training mode.
-    if args.transport is not None or args.resume_output is not None or args.coverage_weight:
+    if (args.transport is not None or args.resume_output is not None
+            or args.coverage_weight or args.stop_task_gradient):
         config.update(transport=mode, batch_bytes=training_batch_bytes(mode, args.batch_size))
         name += f"-{mode}"
+    if args.stop_task_gradient:
+        config["stop_task_gradient"] = True
+        name += "-stop-task-gradient"
     if args.coverage_weight:
         config.update(coverage_weight=args.coverage_weight, coverage_temperature=COVERAGE_TEMPERATURE)
         name += f"-coverage{args.coverage_weight:g}"

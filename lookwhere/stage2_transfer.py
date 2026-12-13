@@ -94,6 +94,14 @@ def _source(folder, checkpoint_hash):
                 or info.get("coverage_temperature") != 0.25 or info["foveas"] != 4):
             raise ValueError("Invalid Stage 2 coverage_assignment")
         info["coverage_assignment"] = assignment
+    if "stop_task_gradient" in config:
+        if (config["stop_task_gradient"] is not True or info["arm"] != "fixed" or epochs != 3
+                or info["foveas"] != 4 or info["map_weight"] != 1 or info["nms_distance"] != 2
+                or config.get("k") != 72 or info.get("transport") != "fp32"
+                or "coverage_weight" in info or "head_init" in config or config.get("native_nms")
+                or config.get("compile") or "final_grid" in config):
+            raise ValueError("Invalid Stage 2 stop_task_gradient")
+        info["stop_task_gradient"] = True
     path = folder / "weights.pt"
     info["weights_sha256"] = _sha256(path)
     if report.get("checkpoint_sha256") != info["weights_sha256"]:
