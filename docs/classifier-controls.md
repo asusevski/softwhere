@@ -26,3 +26,23 @@ Use the [PR #37 training and inference protocol](grpo-sweep.md) at λ=0.2. Each 
 * A possible intervention must preserve transfer against frozen A and meet the proposal's 90% realized sparsity requirement. A recovery relative to E alone is insufficient. These are reused development images and two training seeds. Keep defaults pending independent confirmation. The licensed ImageNet-1K 15+20 epoch benchmark is a separate milestone.
 
 Each job records its timing, metrics, hashes, W&B run and rank-zero XProf trace. Publish the results with images, paired statistics, runtime limitations and the control decision in the PR discussion.
+
+## Reproduce the study
+
+Start with the [audited ImageNet-HR inputs and official checkpoint](lookthere-hr.md#reproduction), the full Imagenette-320 train and val folders at `Open-TokenLearner/data/imagenette2-320/` and W&B configured privately. Use an idle single four-rank TPU host with a separate persistent checkout volume. The launcher puts profiles and W&B scratch under `personal/controls-scratch` on that volume by default. It requires more than 24 GiB free there at the start. Reserve space for eight approximately 428 MiB inference snapshots. Run these commands from the tested checkout.
+
+```bash
+uv sync --frozen --extra tpu
+export SOFTWHERE_DEVICE=tpu SOFTWHERE_BACKEND=tpu SOFTWHERE_AMP_DTYPE=bfloat16
+export HF_HOME=/mnt/data/hf-cache HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+WANDB_MODE=disabled SOFTWHERE_XPROF=0 flock -n personal/tpu-study.lock \
+  ./tpu/run_tpu_dist.sh lookwhere/grpo_study.py --role tb42 --smoke
+export WANDB_GROUP="controls-$(git rev-parse HEAD | cut -c1-7)"
+WANDB_MODE=online ./tpu/run_control_study.sh
+sha256sum --check "personal/$WANDB_GROUP/inputs.sha256"
+(cd "personal/$WANDB_GROUP" && sha256sum --check [et][a-e]4[23].sha256)
+uv run --no-sync python -m lookwhere.control_stats "personal/$WANDB_GROUP"
+```
+
+Each four-character role encodes the operation (`t` for training or `e` for evaluation), arm and training seed. The launcher checks each job before starting the next one and leaves existing results untouched. Require the full queue to exit successfully, 18 verified receipts and successful comparison before drawing conclusions. The optional group suffix `-r1` allows an independent rerun. The analysis includes all per-seed contrasts, counts on the outside set and agreement between the two frozen references.

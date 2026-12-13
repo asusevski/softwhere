@@ -19,10 +19,27 @@ _GROUP = 8
 _ACTIONS = 6**2 + 18**2 + 37**2
 
 
-def optimizers(model):
-    """Fresh, constant-rate optimizers for the two independent updates."""
+def _trainable(arm):
+    """Selector, extractor trunk, classifier. Arm A is evaluation only."""
+    if arm not in ("b", "c", "d", "e"):
+        raise ValueError("Expected training arm b, c, d or e")
+    return arm != "d", arm != "b", arm in ("d", "e")
+
+
+def optimizers(model, arm="e"):
+    """Set train/eval modes and return fresh AdamW optimizers for active groups."""
+    selector, trunk, head = _trainable(arm)
+    model.train()
+    model.zero_grad(set_to_none=True)
+    model.selector.requires_grad_(selector).train(selector)
+    model.extractor.requires_grad_(trunk).train(trunk)
+    model.extractor.head.requires_grad_(head).train(head)
+
     def adam(module, lr):
-        return torch.optim.AdamW(module.parameters(), lr=lr, weight_decay=0.02,
+        params = [p for p in module.parameters() if p.requires_grad]
+        if not params:
+            return None
+        return torch.optim.AdamW(params, lr=lr, weight_decay=0.02,
                                  foreach=False, fused=False)
     return adam(model.selector, 2e-5), adam(model.extractor, 5e-5)
 
@@ -122,14 +139,20 @@ def _advantages(rewards):
     return (centered / std.clamp_min(0.01)[:, None]).clamp(-5, 5), std
 
 
-def step(model, opts, images, labels, valid, uniforms, weight, ctx):
-    """One joint update. Return detached, local valid-image sums on the training device."""
+def step(model, opts, images, labels, valid, uniforms, weight, ctx, arm="e"):
+    """One eight-draw update. Return detached local valid-image sums on device."""
     opt_sel, opt_ext = opts
-    opt_sel.zero_grad(set_to_none=True)
-    opt_ext.zero_grad(set_to_none=True)
     ext = model.extractor
+    active = _trainable(arm)
+    if ((model.selector.training, ext.training, ext.head.training) != active
+            or (opt_sel is not None, opt_ext is not None) != active[:2]):
+        raise ValueError("GRPO model modes and optimizers must match the training arm")
+    train_sel, train_ext, train_head = active
+    for opt in opts:
+        if opt is not None:
+            opt.zero_grad(set_to_none=True)
     labels = labels.masked_fill(~valid, 0)
-    with amp_autocast(ctx.device):
+    with torch.set_grad_enabled(train_sel), amp_autocast(ctx.device):
         prefix, logits = model.select_with_grad(images)
     prefix = prefix.detach()
     keep, fallback, logp, entropy = _sample(logits, model.selector.betas, model.temperature, uniforms)
@@ -142,15 +165,20 @@ def step(model, opts, images, labels, valid, uniforms, weight, ctx):
             scores = ext.head(cls).float()
         return cls, F.cross_entropy(scores, labels, reduction="none")
 
-    cls, first_ce = forward(0)
-    (first_ce * valid).sum().backward()
-    trunk = [p for name, p in ext.named_parameters() if not name.startswith("head.")]
-    ext_norm = _reduce(trunk, total, 1.0)
-    _reduce(ext.head.parameters(), total)
-    opt_ext.step()
+    # In C, propagate CE through the fixed head to the trainable trunk.
+    with torch.set_grad_enabled(train_ext):
+        cls, first_ce = forward(0)
+    ext_norm = 0.0
+    if train_ext:
+        (first_ce * valid).sum().backward()
+        trunk = [p for name, p in ext.named_parameters() if not name.startswith("head.")]
+        ext_norm = _reduce(trunk, total, 1.0)
+        if train_head:
+            _reduce(ext.head.parameters(), total)
+        opt_ext.step()
 
-    # First CE and CLS predate the update. Every correctness gate uses the
-    # updated FP32 head outside autocast. Stream the other seven draws.
+    # Keep the first CE and CLS. Use the current FP32 head for all gates,
+    # including after an update in D/E. Measure all eight rewards in every arm.
     with torch.no_grad():
         losses, gates = [], []
         features, ce = cls.detach(), first_ce.detach()
@@ -165,10 +193,12 @@ def step(model, opts, images, labels, valid, uniforms, weight, ctx):
         rewards = -torch.stack(losses, 1) + weight * (bonus * gate)
         advantage, std = _advantages(rewards)
 
-    objective = -(logp * advantage).mean(1) - 0.2 * entropy
-    (objective * valid).sum().backward()
-    sel_norm = _reduce(model.selector.parameters(), total, 0.5)
-    opt_sel.step()
+    sel_norm = 0.0
+    if train_sel:
+        objective = -(logp * advantage).mean(1) - 0.2 * entropy
+        (objective * valid).sum().backward()
+        sel_norm = _reduce(model.selector.parameters(), total, 0.5)
+        opt_sel.step()
 
     with torch.no_grad():
         metrics = dict(loss=first_ce, reward=rewards.mean(1), gate=gate.mean(1),
