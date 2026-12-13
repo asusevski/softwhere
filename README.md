@@ -1042,16 +1042,30 @@ out=personal/transport-seed42
 mkdir "$out"
 export SOFTWHERE_BACKEND=tpu OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
 export WANDB_GROUP=transport-seed42 SOFTWHERE_XPROF=1
-for trial in a1 b1 b2 a2; do
+order=abba
+trials=(a1 b1 b2 a2)
+for trial in "${trials[@]}"; do
+  LC_ALL=C date -u >> "$out/queue.log"
+  echo "$trial" >> "$out/queue.log"
   mode=fp32
   if [[ "$trial" == b* ]]; then mode=uint8; fi
   ./tpu/run_tpu_dist.sh lookwhere/stage2_transport.py \
     --transport "$mode" --repeat "${trial:1}" --source "$source_dir" \
     --reference "$reference" --output "$out/$trial" --workers 4 --batch-size 16
 done
+LC_ALL=C date -u >> "$out/queue.log"
 uv run --no-sync python lookwhere/transport_stats.py "$out" \
+  --order "$order" --queue-log "$out/queue.log" \
   --reference "$reference" > "$out/comparison.json"
 ```
+
+For the reverse block, set `out=personal/transport-reverse` before creating
+the directory, change `WANDB_GROUP` to a fresh name and use `order=baab`
+with `trials=(b1 a1 a2 b2)`. Keep the reference and every run setting fixed.
+The first pair is now BA and the second AB. Preserve the UTC queue log
+from the launcher so the checker can verify that order. Older ABBA outputs
+still work without either flag. Report blocks separately and compare their
+ordered output hashes before interpreting throughput.
 
 - The measured pass starts a fresh loader after three warm-up batches per
   split. It includes iterator startup, decoding, cropping, transport, both
