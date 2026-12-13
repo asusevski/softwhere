@@ -793,20 +793,25 @@ def _draw_roofline_axes(ax, xprof_data: dict[str, Any], title: str = "TPU Roofli
 
     peak_flop = meta.get("peak_flop_rate", 0.0)
     peak_hbm = meta.get("peak_hbm_bw", 0.0)
+    # XProf reports HBM in GiB/s. The FLOP/B axis and decimal GFLOP/s
+    # ceiling require a bandwidth in 10**9 bytes/s when multiplied.
+    hbm_gb_s = peak_hbm * (2**30 / 1e9)
     ridge = meta.get("hbm_ridge_point", 0.0)
     if ridge <= 0 and peak_flop > 0 and peak_hbm > 0:
-        ridge = peak_flop / peak_hbm
+        ridge = peak_flop / hbm_gb_s
 
     # Draw hardware roofline ceiling
     if peak_flop > 0 and peak_hbm > 0:
         oi_grid = np.logspace(-2, 4, 300)
-        ceiling = np.minimum(peak_hbm * oi_grid, peak_flop)
+        if oi_grid[0] < ridge < oi_grid[-1]:
+            oi_grid = np.sort(np.append(oi_grid, ridge))
+        ceiling = np.minimum(hbm_gb_s * oi_grid, peak_flop)
         ax.plot(oi_grid, ceiling, color="#0f172a", linewidth=2.0, label="TPU Hardware Ceiling")
         ax.axvline(ridge, color="#94a3b8", linestyle="--", linewidth=1.0, label=f"HBM Ridge ({ridge:.0f} FLOP/B)")
         ax.text(
             0.02,
             0.96,
-            f"Peak: {peak_flop / 1000.0:.1f} TFLOP/s\nHBM: {peak_hbm:.0f} GB/s\nRidge: {ridge:.0f} FLOP/B",
+            f"Peak: {peak_flop / 1000.0:.1f} TFLOP/s\nHBM: {peak_hbm:.1f} GiB/s\nRidge: {ridge:.0f} FLOP/B",
             transform=ax.transAxes,
             ha="left",
             va="top",
@@ -985,7 +990,7 @@ def render_xprof_dashboard(
             t_us = times_us[idx]
             gf = op.get("model_gflops", 0.0)
             bw = op.get("hbm_bw_gibs", 0.0)
-            tag = f"{t_us:.0f}us ({gf:.0f} GF/s)" if gf > 1.0 else f"{t_us:.0f}us ({bw:.1f} GB/s)"
+            tag = f"{t_us:.0f}us ({gf:.0f} GF/s)" if gf > 1.0 else f"{t_us:.0f}us ({bw:.1f} GiB/s)"
             ax_hlo.text(t_us + max_t * 0.015, idx, tag, va="center", fontsize=7.6)
         ax_hlo.set_xlim(0, max_t * 1.32 + 1.0)
     else:

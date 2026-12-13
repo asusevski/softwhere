@@ -487,3 +487,21 @@ def test_finish_distributed_run_waits_for_logging_before_exit(monkeypatch):
     ctx.enabled = False
     wandb_xprof.finish_distributed_run(ctx)
     assert events == []
+
+
+@pytest.mark.parametrize("ridge", [0.0, 577.963])
+def test_roofline_bandwidth_units(ridge):
+    """The memory slope, compute plateau and ridge agree in physical units."""
+    from matplotlib.figure import Figure
+
+    ax = Figure().subplots()
+    meta = {"peak_flop_rate": 946700.0, "peak_hbm_bw": 1525.5, "hbm_ridge_point": ridge}
+    wandb_xprof._draw_roofline_axes(ax, {"roofline_meta": meta})
+    line, marker = ax.lines[:2]
+    x, y = line.get_data()
+    assert y[0] / x[0] == pytest.approx(1525.5 * (2**30 / 1e9))
+    assert y[-1] == pytest.approx(946700.0)
+    knee = marker.get_xdata()[0]
+    assert knee == pytest.approx(577.963, abs=0.001)
+    assert y[list(x).index(knee)] == pytest.approx(y[-1], rel=1e-6)
+    assert any("1525.5 GiB/s" in t.get_text() for t in ax.texts)
