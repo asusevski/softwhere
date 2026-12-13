@@ -8,22 +8,26 @@ from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from device_utils import synchronize
 from native_knn import NATIVE_BANK_CHUNK_SIZE as BANK_CHUNK
 from native_knn import NATIVE_QUERY_CHUNK_SIZE as QUERY_CHUNK
 from transfer_scores import score_transfer
-from transfer_stats import paired_gain
+from transfer_stats import paired_gain, paired_miou
 from wandb_xprof import StepPerfTracker, XProfCapture
 
 
 ORDER = ("cpu", "native", "native", "cpu")
 
 
-def _diagnostic(device, name, queries):
-    tracker = StepPerfTracker(device=device, warmup_steps=3)
-    profile = XProfCapture(device, name, math.ceil(queries / QUERY_CHUNK),
-                           start_step=3, active_steps=5)
+def _diagnostic(device, name, queries, chunk):
+    steps = math.ceil(queries / chunk)
+    # The full warmup and timed ABBA passes already ran. At 1024 queries
+    # per chunk HR has exactly five chunks, so trace all five.
+    start = min(3, max(0, steps - 5))
+    tracker = StepPerfTracker(device=device, warmup_steps=start)
+    profile = XProfCapture(device, name, steps, start_step=start, active_steps=5)
 
     @contextmanager
     def step(i):
@@ -31,21 +35,53 @@ def _diagnostic(device, name, queries):
         with profile.step_context(i, label="knn"):
             with profile.record_scope("knn_search"):
                 yield
-        tracker.end_step(i, min(QUERY_CHUNK, queries - i * QUERY_CHUNK), force_sync=True)
+        tracker.end_step(i, min(chunk, queries - i * chunk), force_sync=True)
 
     return profile, tracker, step
+
+
+def _oracle(features, labels, split, changed):
+    """Resolve only disputed queries on the host in FP64, outside timed scoring."""
+    hr = labels.ndim == 2 and labels.dtype == torch.bool
+    if hr:
+        bank = queries = features
+    else:
+        bank = features[:split].flatten(0, 1)
+        queries = features[split:][labels[split:] != -1]
+    bank = F.normalize(bank.double(), dim=1)
+    evidence = []
+    for indices in changed.split(16):
+        scores = F.normalize(queries[indices].double(), dim=1) @ bank.T
+        if hr:
+            scores[torch.arange(len(indices)), indices] = -torch.inf
+        else:
+            scores[:, labels[:split].flatten() == -1] = -torch.inf
+        k = 3 if hr else 20
+        ids = scores.argsort(dim=1, descending=True, stable=True)[:, :k]
+        if hr:
+            votes = labels[ids].sum(dim=1)
+        else:
+            votes = F.one_hot(labels[:split].flatten()[ids], 150).sum(dim=1)
+        evidence.extend(votes.argmax(1).tolist())
+    return evidence
 
 
 def _compare(key, features, labels, config, ctx, *, profile_name=None):
     """Time validated end-to-end scoring, including input and output copies."""
     task, split = config["task"], config["train_count"]
+    deterministic = config.get("deterministic_knn", False)
+    chunk = config.get("query_chunk_size", QUERY_CHUNK)
     records, rows, predictions = {}, {}, {}
     seconds = {mode: [] for mode in ("cpu", "native")}
 
-    def score(mode, step=None):
+    def score(mode, step=None, diagnostics=None):
         native = mode == "native"
-        kwargs = (dict(device=ctx.device, query_chunk_size=QUERY_CHUNK,
-                       bank_chunk_size=BANK_CHUNK, step_context=step) if native else {})
+        kwargs = {}
+        if native or deterministic:
+            kwargs.update(device=ctx.device if native else "cpu", query_chunk_size=chunk,
+                          bank_chunk_size=config.get("bank_chunk_size", BANK_CHUNK), step_context=step)
+        if deterministic:
+            kwargs.update(deterministic=True, diagnostics=diagnostics)
         counts, pred = {}, {}
         result = score_transfer(task, features, labels, split, per_image=counts,
                                 predictions=pred, **kwargs)
@@ -80,18 +116,41 @@ def _compare(key, features, labels, config, ctx, *, profile_name=None):
     records.update(cpu_seconds=seconds["cpu"], native_seconds=seconds["native"],
                    changed=int(changed.sum()), rank=ctx.rank,
                    speedup=sum(seconds["cpu"]) / sum(seconds["native"]),
-                   **paired_gain(rows["cpu"], rows["native"], seed=config["seed"]))
+                   **paired_gain(rows["cpu"], rows["native"], seed=config["seed"],
+                                 draws=config.get("bootstrap_draws")))
     arrays = {"queries": rows["cpu"]["queries"].tolist(), "changed": by_image.long().tolist()}
     for mode in seconds:
         records[mode + "_sha256"] = hashlib.sha256(predictions[mode].long().numpy().tobytes()).hexdigest()
         arrays[mode] = rows[mode]["correct"].tolist()
     profile = tracker = None
     if profile_name is not None:
-        profile, tracker, step = _diagnostic(ctx.device, profile_name, queries)
+        profile, tracker, step = _diagnostic(ctx.device, profile_name, queries, chunk)
         with profile:
             _, _, observed = score("native", step)
         if not torch.equal(predictions["native"], observed):
             raise RuntimeError("kNN profiling changed predictions")
+    if deterministic:
+        # Store query-level evidence as well as hit counts. Different labels
+        # can both be correct on HR, or both wrong on either split.
+        records["bank_sha256"] = hashlib.sha256(features.contiguous().numpy()).hexdigest()
+        records["labels_sha256"] = hashlib.sha256(labels.contiguous().numpy()).hexdigest()
+        for mode in seconds:
+            arrays[mode + "_labels"] = predictions[mode].tolist()
+        if task == "ade":
+            arrays["targets"] = labels[split:].tolist()
+            records["miou"] = paired_miou(predictions["cpu"], predictions["native"], labels[split:],
+                                          seed=config["seed"], draws=config["bootstrap_draws"])
+        disputed = changed.nonzero().flatten()
+        if len(disputed):
+            evidence = {"queries": disputed.tolist(),
+                        "fp64_labels": _oracle(features, labels, split, disputed)}
+            for mode in seconds:
+                neighbors = {}
+                _, _, replay = score(mode, diagnostics=neighbors)
+                if not torch.equal(replay, predictions[mode]):
+                    raise RuntimeError(f"Neighbor diagnostics changed {mode} predictions")
+                evidence[mode] = {field: value[disputed].tolist() for field, value in neighbors.items()}
+            arrays["disputes"] = evidence
     return records, arrays, profile, tracker
 
 
@@ -139,6 +198,8 @@ def compare_banks(paths, features, config, ctx, name):
 def summary(scores):
     metrics = {}
     for key, record in scores.items():
+        for field, value in record.get("miou", {}).items():
+            metrics[f"knn/{key}/miou_{field}"] = value
         for field in ("speedup", "changed", "gain_pp", "ci_low_pp", "ci_high_pp"):
             metrics[f"knn/{key}/{field}"] = record[field]
         for mode in ("cpu", "native"):

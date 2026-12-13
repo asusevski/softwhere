@@ -90,6 +90,7 @@ def score_transfer(
     task: str, features: Tensor, labels: Tensor, train_count: int, *,
     per_image: dict[str, Tensor] | None = None, device: torch.device | str | None = None,
     predictions: dict[str, Tensor] | None = None,
+    deterministic: bool = False, diagnostics: dict[str, Tensor] | None = None,
     step_context: Callable[[int], AbstractContextManager] | None = None,
     query_chunk_size: int | None = None, bank_chunk_size: int | None = None,
 ) -> dict[str, float | int]:
@@ -107,15 +108,29 @@ def score_transfer(
     predictions["labels"] receives the actual 1D CPU long predictions in valid
     query order (ADE image-major, skipping void positions).
 
-    device=None keeps the CPU reference (1024 queries by 8192 bank rows).
-    An explicit device uses FP32 native search and voting (512 by 16384).
+    By default device=None keeps the CPU reference (1024 queries by 8192
+    bank rows). An explicit device uses FP32 native search (512 by 16384).
     step_context(i) wraps native search and voting once per zero-based query
-    block. Exact cosine ties can select different neighbors across backends.
+    block. Legacy neighbor ties follow torch.topk.
+
+    deterministic=True uses native FP32 search (CPU if device is omitted)
+    with ties broken by ascending original bank row. Different computed
+    cosines can still change ranks. For a separate untimed deterministic
+    pass, diagnostics receives CPU "ids" (long) and "scores" (float32) in
+    prediction order. Columns are the 3 HR or 20 ADE voters in rank order,
+    plus the next eligible neighbor when available. HR excludes self. ADE
+    IDs index the original flattened training bank including gaps for voids.
     """
     if per_image is not None and not isinstance(per_image, dict):
         raise TypeError("per_image must be a dict or None")
     if predictions is not None and not isinstance(predictions, dict):
         raise TypeError("predictions must be a dict or None")
+    if type(deterministic) is not bool:
+        raise TypeError("deterministic must be a bool")
+    if diagnostics is not None and not isinstance(diagnostics, dict):
+        raise TypeError("diagnostics must be a dict or None")
+    if diagnostics is not None and not deterministic:
+        raise ValueError("diagnostics requires deterministic=True")
     if step_context is not None and not callable(step_context):
         raise TypeError("step_context must be callable or None")
     chunks = {}
@@ -139,9 +154,12 @@ def score_transfer(
     else:
         queries, bank, bank_labels, valid, targets, keys = _prepare_ade(features, labels, train_count)
 
+    if deterministic and device is None:
+        device = "cpu"
     if device is not None:
         predicted = native_predictions(queries, bank, bank_labels, device=device,
-                                       step_context=step_context, **chunks)
+                                       step_context=step_context, deterministic=deterministic,
+                                       diagnostics=diagnostics, **chunks)
     elif task == "hr":
         predicted = _hr_reference(features, labels, **chunks)
     else:

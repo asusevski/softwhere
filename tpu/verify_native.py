@@ -16,14 +16,29 @@ from patch_selection import CompiledNMS, select_per_map_nms_batched, select_per_
 from transfer_scores import score_transfer
 
 
-def check_search(task, x, labels, split, device):
+def check_search(task, x, labels, split, device, *, deterministic=False):
     reference, observed = {}, {}
     score_transfer(task, x, labels, split, predictions=reference)
     score_transfer(task, x, labels, split, predictions=observed, device=device)
     torch.testing.assert_close(observed["labels"], reference["labels"], rtol=0, atol=0)
+    if deterministic:
+        # The fixtures use one-hot keys with exact cosine ties. Check the
+        # neighbor identities themselves, including the first excluded key.
+        expected = {}
+        score_transfer(task, x, labels, split, deterministic=True, diagnostics=expected)
+        for q, b in ((512, 16384), (1024, 8192)):
+            neighbors = {}
+            score_transfer(task, x, labels, split, predictions=observed, device=device,
+                           deterministic=True, query_chunk_size=q, bank_chunk_size=b, diagnostics=neighbors)
+            torch.testing.assert_close(neighbors, expected, rtol=0, atol=0)
+            torch.testing.assert_close(observed["labels"], reference["labels"], rtol=0, atol=0)
+            # The measured path omits the diagnostic candidate and its transfer.
+            score_transfer(task, x, labels, split, predictions=observed, device=device,
+                           deterministic=True, query_chunk_size=q, bank_chunk_size=b)
+            torch.testing.assert_close(observed["labels"], reference["labels"], rtol=0, atol=0)
 
 
-def check_kernels(ctx, *, compile_nms=False):
+def check_kernels(ctx, *, compile_nms=False, deterministic=False):
     rng = torch.Generator().manual_seed(42 + ctx.rank)
     select = CompiledNMS() if compile_nms else select_per_map_nms_native
     # Exercise both transfer controls as well as the paired replay and training shapes.
@@ -72,17 +87,17 @@ def check_kernels(ctx, *, compile_nms=False):
 
     # Each HR query has exactly three identical peers. Removing self breaks
     # the two-vs-two class tie. The last query chunk is deliberately short.
-    ids = torch.arange(520)
+    ids = torch.arange(1080)
     hr = torch.eye(768)[ids // 4]
-    labels = torch.zeros(520, 1000, dtype=torch.bool)
+    labels = torch.zeros(len(ids), 1000, dtype=torch.bool)
     labels[ids, ids % 4 // 2] = True
-    check_search("hr", hr, labels, 0, ctx.device)
+    check_search("hr", hr, labels, 0, ctx.device, deterministic=deterministic)
 
     # Span a full bank block, a padded tail, ignored keys and void queries.
-    classes = torch.arange(17000).view(-1, 10) % 32
+    classes = torch.arange(17500).view(-1, 10) % 32
     ade = torch.eye(768)[classes]
     classes[::7, 1] = -1
-    check_search("ade", ade, classes, 1640, ctx.device)
+    check_search("ade", ade, classes, 1640, ctx.device, deterministic=deterministic)
     print(f"PASS rank={ctx.rank} on {ctx.device} native NMS, HR and ADE kNN", flush=True)
 
 
@@ -90,11 +105,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native-nms", action="store_true", help="Explicitly select the default native NMS")
     parser.add_argument("--compile", action="store_true", help="Also verify compiled --native-nms")
+    parser.add_argument("--deterministic-knn", action="store_true", help="Verify both tiled search shapes")
     args = parser.parse_args()
     if args.compile and not args.native_nms:
         parser.error("--compile requires --native-nms")
     context = init_distributed()
     try:
-        check_kernels(context, compile_nms=args.compile)
+        check_kernels(context, compile_nms=args.compile, deterministic=args.deterministic_knn)
     finally:
         cleanup_distributed()

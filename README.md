@@ -1362,6 +1362,36 @@ replay eight disposable updates for the diagnostic trace (three warm-up,
 five captured on rank zero) and reload the saved weights. The replay does
 not enter the epoch history, evaluation or checkpoint.
 
+### Compare deterministic kNN across tile sizes
+
+On the same four-chip host, use the seed-42 fixed Stage 2 run as `FIXED`.
+Keep `SOFTWHERE_SCRATCH` on a filesystem shared by all four local ranks.
+
+```bash
+./tpu/run_tpu_dist.sh tpu/verify_native.py --deterministic-knn
+WANDB_GROUP="knn-$(git rev-parse --short HEAD)" ./tpu/run_knn_study.sh "$FIXED"
+```
+
+The launcher runs ImageNet-HR and ADE20K at 512 × 16,384, then reverses
+the dataset order at 1,024 × 8,192. Both tile shapes use the same checkpoint,
+72 selected patches, and the same four feature banks. Set
+`SOFTWHERE_COMPILE_NMS=0` for eager selection across the whole study.
+
+In `transfer_eval.py`, add `--deterministic-knn` to `--compare-knn` or
+`--native-knn`. Override tiles with `--query-chunk-size` and
+`--bank-chunk-size`. Exact FP32 cosine ties favor the lowest original
+bank ID, including at the cutoff and across tiles. Precision differences
+can still move near-ties. HR excludes the query itself. ADE ignores void
+keys and queries. Both tasks choose the lowest class on vote ties.
+
+The comparison times CPU → TPU → TPU → CPU after warming both paths on
+identical banks. Each timed prediction must match the same backend's warmup.
+Separate diagnostics retain disputed neighbor IDs, scores and FP64 reference
+votes. The learned head's rank-zero search is profiled outside those timings.
+Accuracy and sampled mIoU intervals use 20,000 paired resamples of whole
+images. For each draw, mIoU pools intersections and unions before averaging
+over classes with a nonempty union. Intervals condition on the fixed banks.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:
