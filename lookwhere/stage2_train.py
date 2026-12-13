@@ -18,7 +18,7 @@ from device_utils import (
 from softwhere_experiment_utils import default_ade_root
 from stage2_data import make_loaders
 from stage2_model import Stage2Model
-from stage2_recall import evaluate_recall
+from stage2_recall import DIAGNOSTIC_FIELDS, evaluate_recall
 from tokenlearner.checkpoint import capture_rng, restore_rng
 from tokenlearner.device import save_checkpoint_cpu  # Atomic replacement of the last complete epoch.
 from transfer_eval import fingerprint
@@ -38,7 +38,10 @@ def parse_args(argv=None):
     parser.add_argument("--root", type=Path, default=HERE.parent / "Open-TokenLearner/data/imagenette2-320")
     parser.add_argument("--ade-root", type=Path, default=default_ade_root())
     parser.add_argument("--checkpoint", type=Path, default=HERE / "lookwhere_dinov2.pt")
-    parser.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
+    init = parser.add_mutually_exclusive_group()
+    init.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
+    init.add_argument("--fresh-head", action="store_true", help="Seed a new v10 conv head, including at S=4")
+    parser.add_argument("--foveas", type=int, choices=(2, 4, 8), default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=16, help="Per replica")
     parser.add_argument("--workers", type=int, default=4)
@@ -46,6 +49,10 @@ def parse_args(argv=None):
     parser.add_argument("--epochs", type=int, default=3, help="Positive multiple of three")
     parser.add_argument("--resume", type=Path, help="Resume an epoch boundary in a new output directory")
     args = parser.parse_args(argv)
+    if args.fresh_head:
+        args.head = None
+    elif args.foveas != 4:
+        parser.error("--foveas 2 or 8 requires --fresh-head")
     if args.epochs <= 0 or args.epochs % 3:
         parser.error("Specify complete, equal thirds with --epochs 3, 6, ...")
     if not 0 <= args.seed < 2**32:
@@ -189,6 +196,8 @@ def fit(args, ctx, model, train, val, config, run, name):
                            val_top1_pct=100 * sum(val_hits) / len(val_hits),
                            ade_small_recall_pct=100 * sum(ade["hits"]) / sum(ade["totals"]),
                            nms_small_recall_pct=100 * sum(ade["nms_hits"]) / sum(ade["totals"]))
+                if args.fresh_head:
+                    row.update({f"ade_{key}": ade[key] for key in DIAGNOSTIC_FIELDS})
                 history.append(row)
                 print(json.dumps(row, allow_nan=False), flush=True)
                 if is_wandb_active(run):
@@ -213,6 +222,8 @@ def fit(args, ctx, model, train, val, config, run, name):
         "final/train_seconds": seconds,
         "final/draws_per_second": args.epochs * config["draws_per_epoch"] / seconds,
     }
+    if args.fresh_head:
+        final.update({f"final/ade_{key}": ade[key] for key in DIAGNOSTIC_FIELDS})
     weights_path = args.output / "weights.pt"
     metrics = dict(config=config, history=history, val_hits=val_hits, ade=ade, final=final,
                    checkpoint_sha256=fingerprint(weights_path), first_epoch=first,
@@ -239,13 +250,25 @@ def train_stage2(args, ctx):
                                     pin_memory=ctx.device.type == "cuda")
     config = dict(**info, arm=args.arm, seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
                   world_size=ctx.world_size, k=72, lr=args.lr, weight_decay=0.01, map_weight=1.0,
-                  workers=args.workers, device=ctx.device.type, grid=37, nms_distance=2, foveas=4,
+                  workers=args.workers, device=ctx.device.type, grid=37, nms_distance=2, foveas=args.foveas,
                   steps_per_epoch=len(train), draws_per_epoch=len(train) * args.batch_size * ctx.world_size,
-                  checkpoint_sha256=fingerprint(args.checkpoint), head_sha256=fingerprint(args.head))
+                  checkpoint_sha256=fingerprint(args.checkpoint))
     name = f"stage2-{args.arm}-seed{args.seed}"
+    if args.fresh_head:
+        # Record the actual initialized tensors before logging or restoring a resume.
+        model = Stage2Model(args.checkpoint, None, ctx.device, len(info["classes"]), k=config["k"],
+                            foveas=args.foveas, fresh_head=True, seed=args.seed)
+        config.update(head_init="fresh_v10_conv", initial_head_sha256=model.initial_head_sha256,
+                      head_sha256=model.initial_head_sha256)
+        name += f"-fresh-s{args.foveas}"
+    else:
+        config["head_sha256"] = fingerprint(args.head)
     with init_wandb_run(name=name, job_type="stage2", device=ctx.device, config=config,
                         tags=["imagenette", "curriculum", args.arm], enabled=ctx.is_main) as run:
-        model = Stage2Model(args.checkpoint, args.head, ctx.device, len(info["classes"]), k=config["k"])
+        if args.fresh_head:
+            seed_all(args.seed, ctx.device)  # Match training RNG across widths and ranks.
+        else:
+            model = Stage2Model(args.checkpoint, args.head, ctx.device, len(info["classes"]), k=config["k"])
         fit(args, ctx, model, train, val, config, run, name)
 
 
