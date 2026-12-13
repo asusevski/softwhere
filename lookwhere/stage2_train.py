@@ -61,6 +61,8 @@ def parse_args(argv=None):
                         help="Weight on spatial KL in CE + weight * KL (0 trains with CE alone)")
     parser.add_argument("--coverage-weight", type=float, choices=(0.0, 0.1), default=0.0,
                         help="Add teacher-peak coverage KL to the fixed, warm FP32 training objective")
+    parser.add_argument("--coverage-assignment", choices=("rank", "spatial"),
+                        help="Assign 18 peaks per map by cyclic rank or Morton order (default: mixture KL)")
     parser.add_argument("--epochs", type=int, default=3, help="Positive multiple of three")
     parser.add_argument("--resume", type=Path, help="Resume an epoch boundary in a new output directory")
     parser.add_argument("--resume-output", type=Path,
@@ -70,6 +72,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.compile and not args.native_nms:
         parser.error("--compile requires --native-nms")
+    if args.coverage_assignment is not None and not args.coverage_weight:
+        parser.error("--coverage-assignment requires --coverage-weight 0.1")
     if args.coverage_weight and (
             args.arm != "fixed" or args.epochs != 3 or args.fresh_head or args.foveas != 4
             or args.native_nms or args.transport == "bf16" or args.map_weight != 1.0
@@ -230,7 +234,10 @@ def restore(path, config, model, optimizer, scaler, ctx):
 
 
 def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile, *,
-                map_weight=1.0, coverage_weight=0.0, diagnostic_steps=None, benchmark=False, transport=None):
+                map_weight=1.0, coverage_weight=0.0, coverage_assignment=None, diagnostic_steps=None,
+                benchmark=False, transport=None):
+    if coverage_assignment is not None and coverage_weight != 0.1:
+        raise ValueError("Quota assignment requires coverage weight 0.1")
     net.train()
     loader.sampler.set_epoch(epoch)
     batch = loader.batch_size * ctx.world_size
@@ -262,7 +269,8 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
             optimizer.zero_grad(set_to_none=True)
             with profile.record_scope("stage2_forward"), amp_autocast(ctx.device):
                 if coverage_weight:
-                    logits, kl, peak_kl = net(images, resolution, coverage=True)
+                    logits, kl, peak_kl = net(images, resolution, coverage=True,
+                                              coverage_assignment=coverage_assignment)
                 else:
                     logits, kl = net(images, resolution)
                 ce = F.cross_entropy(logits.float(), labels)
@@ -409,7 +417,9 @@ def fit(args, ctx, model, train, val, config, run, name):
     if transport is not None and ctx.is_main:
         pairing = _pairing(model, train.sampler, range(first, args.epochs))
     separate = args.profile_after_training
-    coverage_weight = config.get("coverage_weight", 0.0)
+    objective = dict(map_weight=config.get("map_weight", 1.0),
+                     coverage_weight=config.get("coverage_weight", 0.0),
+                     coverage_assignment=config.get("coverage_assignment"))
     if separate and len(train) < 8:
         raise ValueError("Separate profiling needs three warmup and five active training batches")
     tracker = StepPerfTracker(device=ctx.device, warmup_steps=3, sync_every=25)
@@ -420,8 +430,7 @@ def fit(args, ctx, model, train, val, config, run, name):
         for epoch in range(first, args.epochs):
             resolution = args.final_grid or resolution_at(args.arm, epoch, args.epochs)
             row = train_epoch(net, train, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile,
-                              map_weight=config.get("map_weight", 1.0), coverage_weight=coverage_weight,
-                              benchmark=separate, transport=transport)
+                              benchmark=separate, transport=transport, **objective)
             started = time.perf_counter()
             val_hits = validate(model, val, ctx)
             ade = evaluate_recall(model, ctx, args.ade_root, args.batch_size, args.workers, k=config["k"])
@@ -458,8 +467,7 @@ def fit(args, ctx, model, train, val, config, run, name):
         diagnostic = StepPerfTracker(device=ctx.device, warmup_steps=3)
         with profile:
             train_epoch(net, train, epoch, resolution, optimizer, scaler, ctx, None, diagnostic, profile,
-                        map_weight=config.get("map_weight", 1.0), coverage_weight=coverage_weight,
-                        diagnostic_steps=8, transport=transport)
+                        diagnostic_steps=8, transport=transport, **objective)
         saved = load_state_dict_cpu(args.output / "weights.pt")
         for part in PARTS:
             getattr(model, part).load_state_dict(saved[part])
@@ -530,6 +538,9 @@ def train_stage2(args, ctx):
     if args.coverage_weight:
         config.update(coverage_weight=args.coverage_weight, coverage_temperature=COVERAGE_TEMPERATURE)
         name += f"-coverage{args.coverage_weight:g}"
+        if args.coverage_assignment is not None:
+            config["coverage_assignment"] = args.coverage_assignment
+            name += f"-{args.coverage_assignment}"
     if args.fresh_head:
         # Record the actual initialized tensors before logging or restoring a resume.
         model = Stage2Model(args.checkpoint, None, ctx.device, len(info["classes"]), k=config["k"],

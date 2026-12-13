@@ -58,6 +58,41 @@ def check_coverage(ctx):
     print(f"Coverage value and gradients verified rank={ctx.rank}", flush=True)
 
 
+def check_quota(ctx):
+    """Verify both CPU assignments and the device loss and gradient against dense FP64 KL."""
+    from stage2_model import quota_kl, quota_teacher_ids
+
+    rng = torch.Generator().manual_seed(42 + ctx.rank)
+    data = torch.rand(16, 4, 37**2, generator=rng)
+    teacher = torch.rand(16, 1, 37**2, generator=rng)
+    teacher[0].zero_()
+    ids = select_per_map_nms_batched(teacher, 72, 37, 2)
+
+    def quadrants(site):
+        # Read quadrants from coarse to fine, left to right then top to bottom.
+        y, x = divmod(site, 37)
+        return tuple(2 * ((y >> bit) & 1) + ((x >> bit) & 1) for bit in range(5, -1, -1))
+
+    for assignment in ("rank", "spatial"):
+        rows = ids.tolist()
+        if assignment == "spatial":
+            rows = [sorted(row, key=quadrants) for row in rows]
+        reference = torch.tensor([[row[i::4] for i in range(4)] for row in rows])
+        assigned = quota_teacher_ids(ids, assignment)
+        torch.testing.assert_close(assigned, reference, rtol=0, atol=0)
+        host = data.double().requires_grad_()
+        target = torch.zeros_like(host).scatter_(2, reference, 1 / 18)
+        log_probs = (host / 0.25).log_softmax(-1)
+        expected = torch.nn.functional.kl_div(log_probs, target, reduction="none").sum(-1).mean()
+        expected.backward()
+        maps = data.to(ctx.device).detach().requires_grad_()
+        actual = quota_kl(maps, assigned.to(ctx.device))
+        actual.backward()
+        torch.testing.assert_close(actual.detach().cpu(), expected.detach().float(), rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(maps.grad.cpu(), host.grad.float(), rtol=1e-4, atol=1e-7)
+    print(f"Quota value and gradients verified rank={ctx.rank}", flush=True)
+
+
 def check_kernels(ctx, *, compile_nms=False, deterministic=False, sparsity_study=False):
     rng = torch.Generator().manual_seed(42 + ctx.rank)
     select = CompiledNMS() if compile_nms else select_per_map_nms_native
@@ -68,7 +103,7 @@ def check_kernels(ctx, *, compile_nms=False, deterministic=False, sparsity_study
     for k in budgets:
         if compile_nms or sparsity_study:
             cases.extend([(37, k, 1, 1), (37, k, 1, 2)])
-        # All four learned heads share the student shape. Grid bypasses NMS.
+        # All learned heads share the student shape. Grid bypasses NMS.
         cases.append((37, k, 4, 2))
     for grid, k, width, distance in cases:
         # Include a flat map and repeated scores. The small grid forces fallback.
@@ -132,6 +167,8 @@ if __name__ == "__main__":
     parser.add_argument("--deterministic-knn", action="store_true", help="Verify both tiled search shapes")
     parser.add_argument("--coverage-study", action="store_true",
                         help="Verify the 72-patch teacher coverage loss and selector gradient")
+    parser.add_argument("--quota-study", action="store_true",
+                        help="Verify rank and spatial quotas, losses and selector gradients")
     parser.add_argument("--sparsity-study", action="store_true",
                         help="Check teacher d1/d2 and four-map student d2 NMS at k=16, 72 and 128")
     args = parser.parse_args()
@@ -141,6 +178,8 @@ if __name__ == "__main__":
     try:
         if args.coverage_study:
             check_coverage(context)
+        if args.quota_study:
+            check_quota(context)
         check_kernels(context, compile_nms=args.compile, deterministic=args.deterministic_knn,
                       sparsity_study=args.sparsity_study)
     finally:

@@ -15,7 +15,7 @@ METHODS = ["lookwhere", "lookwhere_nms", "grid", *(f"{name}_d2" for name in HEAD
 CPU = torch.device("cpu")
 
 
-@pytest.mark.parametrize("study", ["sparsity_study", "coverage_study"])
+@pytest.mark.parametrize("study", ["sparsity_study", "coverage_study", "quota_study"])
 def test_study_releases_graphs_before_tpu_runtime_exit(monkeypatch, study):
     events = []
     ctx = SimpleNamespace(backend="tpu_dist", rank=0, device=CPU)
