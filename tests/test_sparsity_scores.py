@@ -6,12 +6,28 @@ import pytest
 import torch
 
 import sparsity_scores as scoring
+import transfer_eval
 from transfer_eval import _study_replay, parse_args
 
 
 HEADS = ("f42", "b42", "b43", "f43")
 METHODS = ["lookwhere", "lookwhere_nms", "grid", *(f"{name}_d2" for name in HEADS)]
 CPU = torch.device("cpu")
+
+
+def test_sparsity_releases_graphs_before_tpu_runtime_exit(monkeypatch):
+    events = []
+    ctx = SimpleNamespace(backend="tpu_dist", rank=0, device=CPU)
+    monkeypatch.setattr(transfer_eval, "init_distributed", lambda: ctx)
+    monkeypatch.setattr(transfer_eval, "parse_args", lambda: SimpleNamespace(sparsity_study=True))
+    monkeypatch.setattr(transfer_eval, "run_eval", lambda *args: events.append("evaluation"))
+    monkeypatch.setattr(transfer_eval, "cleanup_distributed", lambda: events.append("destroy"))
+    monkeypatch.setattr(torch.compiler, "reset", lambda: events.append("reset"))
+    monkeypatch.setattr(transfer_eval.gc, "collect", lambda: events.append("gc"))
+    monkeypatch.setattr(transfer_eval, "synchronize", lambda device: events.append("sync"))
+    monkeypatch.setattr(transfer_eval.dist, "barrier", lambda: events.append("barrier"))
+    transfer_eval._run_cli()
+    assert events == ["evaluation", "reset", "gc", "sync", "barrier", "sync"]
 
 
 def context(rank=0, size=1):

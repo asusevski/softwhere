@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+import gc
 import hashlib
 from itertools import islice
 import json
@@ -437,7 +438,18 @@ def _run_cli():
     context = init_distributed()
     defer_cleanup = False
     try:
-        run_eval(parse_args(), context)
+        args = parse_args()
+        run_eval(args, context)
+        if context.backend == "tpu_dist" and getattr(args, "sparsity_study", False):
+            # The model and the rank-zero trace live in run_eval. Drain cycles
+            # and compiled graphs after that frame is gone, while all chips
+            # and the runtime are still available. Keep the exit hook's barrier.
+            torch.compiler.reset()
+            gc.collect()
+            synchronize(context.device)
+            dist.barrier()
+            synchronize(context.device)
+            print(f"Completed sparsity cleanup rank={context.rank}", flush=True)
         # TorchTPU's exit hook needs the process group for its final barrier.
         # Only defer cleanup when all evaluation and logging completed normally.
         defer_cleanup = context.backend == "tpu_dist"
