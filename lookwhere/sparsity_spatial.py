@@ -3,21 +3,30 @@
 import torch
 
 from device_utils import all_reduce_sum, amp_autocast
+from sparsity_scores import COVERAGE_SOURCES, SPARSITY_SOURCES
 import stage2_recall as recall
 from transfer_features import _GRID
 
 
-_HEADS = {f"{label}_d2": label for label in ("f42", "b42", "b43", "f43")}
-_POLICIES = ("lookwhere", "lookwhere_nms", "grid", *_HEADS)
+_CONTROLS = ("lookwhere", "lookwhere_nms", "grid")
 _COUNTS = ("hits", "totals", "teacher_overlap", "grid_overlap", "spacing_violations")
 _MAPS = ("pairwise_jaccard", "peak_collision", "normalized_entropy")
+
+
+def _study_heads(policies):
+    for labels in (SPARSITY_SOURCES, COVERAGE_SOURCES):
+        heads = {f"{label}_d2": label for label in labels}
+        if len(policies) == len(_CONTROLS) + len(heads) and set(policies) == {*_CONTROLS, *heads}:
+            return heads
+    raise ValueError("Expected the seven distance-2 study policies")
 
 
 def _batch_rows(ids, maps, components, batch_size, k):
     # stage2_spacing imports the transfer CLI. Import its CPU helper only at runtime.
     from stage2_spacing import fallback_counts
 
-    if set(ids) != set(_POLICIES) or set(maps) != set(_HEADS.values()):
+    heads = _study_heads(ids)
+    if set(maps) != set(heads.values()):
         raise ValueError("Expected all seven spatial policies and four learned heads")
     for picks in ids.values():
         if (picks.device.type != "cpu" or picks.dtype != torch.long or picks.shape != (batch_size, k)
@@ -32,7 +41,7 @@ def _batch_rows(ids, maps, components, batch_size, k):
         return torch.zeros((n, _GRID**2), dtype=torch.bool).scatter_(1, ids[name][:n], True)
 
     teacher, grid = mask("lookwhere_nms"), mask("grid")
-    for name in _POLICIES:
+    for name in ids:
         picks = ids[name][:n]
         hits = []
         for row, regions in zip(picks.tolist(), components, strict=True):
@@ -40,12 +49,12 @@ def _batch_rows(ids, maps, components, batch_size, k):
             hits.append(sum(not region.isdisjoint(chosen) for region in regions))
         violations = fallback_counts(picks, 2)
         # Each pick removes at most 9 cells. Even 128 picks cannot exhaust 37².
-        if (name == "lookwhere_nms" or name in _HEADS) and violations.any():
+        if (name == "lookwhere_nms" or name in heads) and violations.any():
             raise ValueError(f"Unexpected distance-2 spacing violation in {name}")
         values = torch.stack((torch.tensor(hits), totals, teacher.gather(1, picks).sum(1),
                               grid.gather(1, picks).sum(1), violations), dim=1).float()
-        if name in _HEADS:
-            scores = maps[_HEADS[name]]
+        if name in heads:
+            scores = maps[heads[name]]
             if (scores.ndim != 3 or scores.shape[0] != batch_size or scores.shape[2] != _GRID**2
                     or scores.shape[1] < 2 or scores.dtype != torch.float32 or scores.device.type != "cpu"
                     or not torch.isfinite(scores).all()):
@@ -97,16 +106,16 @@ def evaluate_spatial(model, ctx, root, batch_size, workers, k):
     if (model.training or type(k) is not int or k not in (16, 72, 128)
             or type(batch_size) is not int or batch_size < 1 or type(workers) is not int or workers < 0):
         raise ValueError("Expected an eval model, positive batch size, nonnegative workers and k=16, 72 or 128")
-    if len(model.methods) != len(_POLICIES) or set(model.methods) != set(_POLICIES):
-        raise ValueError("Expected the seven distance-2 sparsity sweep policies")
+    policies = tuple(model.methods)
+    heads = _study_heads(policies)
     loader = recall.validation_loader(ctx, root, batch_size, workers)
     n = len(loader.dataset)
     if n != recall._VAL_IMAGES or not n:
         raise ValueError("Expected the full ADE validation split")
 
     owners = torch.zeros(n, 1, dtype=torch.float32)
-    tables = {name: torch.zeros(n, len(_COUNTS) + (len(_MAPS) if name in _HEADS else 0),
-                                dtype=torch.float32) for name in _POLICIES}
+    tables = {name: torch.zeros(n, len(_COUNTS) + (len(_MAPS) if name in heads else 0),
+                                dtype=torch.float32) for name in policies}
     for step, (images, indices, components) in enumerate(loader):
         start = step * batch_size * ctx.world_size + ctx.rank
         expected = start + torch.arange(batch_size) * ctx.world_size
@@ -133,7 +142,7 @@ def evaluate_spatial(model, ctx, root, batch_size, workers, k):
         return None
     scores, counts = {}, {}
     parts = merged[:, 1:].split([values.size(1) for values in tables.values()], dim=1)
-    for name, table in zip(_POLICIES, parts, strict=True):
+    for name, table in zip(policies, parts, strict=True):
         key = f"{name}_k{k}"
         scores[key], counts[key] = _summarize(table, k)
     return scores, counts

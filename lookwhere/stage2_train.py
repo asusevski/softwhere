@@ -21,7 +21,7 @@ from device_utils import (
 from image_transport import ImageTransport
 from softwhere_experiment_utils import default_ade_root
 from stage2_data import make_loaders, training_batch_bytes
-from stage2_model import Stage2Model
+from stage2_model import COVERAGE_TEMPERATURE, Stage2Model
 from stage2_recall import DIAGNOSTIC_FIELDS, evaluate_recall
 from tokenlearner.checkpoint import capture_rng, restore_rng
 from tokenlearner.device import save_checkpoint_cpu  # Atomic replacement of the last complete epoch.
@@ -59,6 +59,8 @@ def parse_args(argv=None):
     parser.add_argument("--lr", type=float, default=3e-5)
     parser.add_argument("--map-weight", type=float, default=1.0,
                         help="Weight on spatial KL in CE + weight * KL (0 trains with CE alone)")
+    parser.add_argument("--coverage-weight", type=float, choices=(0.0, 0.1), default=0.0,
+                        help="Add teacher-peak coverage KL to the fixed, warm FP32 training objective")
     parser.add_argument("--epochs", type=int, default=3, help="Positive multiple of three")
     parser.add_argument("--resume", type=Path, help="Resume an epoch boundary in a new output directory")
     parser.add_argument("--resume-output", type=Path,
@@ -68,6 +70,12 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.compile and not args.native_nms:
         parser.error("--compile requires --native-nms")
+    if args.coverage_weight and (
+            args.arm != "fixed" or args.epochs != 3 or args.fresh_head or args.foveas != 4
+            or args.native_nms or args.transport == "bf16" or args.map_weight != 1.0
+            or args.final_grid is not None):
+        parser.error("--coverage-weight 0.1 requires three fixed epochs, a warm four-map head, "
+                     "FP32 transport, host NMS and --map-weight 1")
     if args.final_grid is not None:
         if args.resume is None or args.arm != "progressive" or args.epochs != 3:
             parser.error("--final-grid requires --resume, --arm progressive and --epochs 3")
@@ -209,6 +217,10 @@ def restore(path, config, model, optimizer, scaler, ctx):
     history = state["history"]
     if not 0 < len(history) < config["epochs"] or len(state["rng"]) != ctx.world_size:
         raise ValueError("Invalid epoch boundary or missing RNG state")
+    if "coverage_weight" in config and any(
+            type(row.get("coverage_kl")) not in (int, float) or not math.isfinite(row["coverage_kl"])
+            for row in history):
+        raise ValueError("Coverage resume requires finite coverage_kl history")
     for name in PARTS:
         getattr(model, name).load_state_dict(state["weights"][name])
     optimizer.load_state_dict(state["optimizer"])
@@ -218,7 +230,7 @@ def restore(path, config, model, optimizer, scaler, ctx):
 
 
 def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile, *,
-                map_weight=1.0, diagnostic_steps=None, benchmark=False, transport=None):
+                map_weight=1.0, coverage_weight=0.0, diagnostic_steps=None, benchmark=False, transport=None):
     net.train()
     loader.sampler.set_epoch(epoch)
     batch = loader.batch_size * ctx.world_size
@@ -230,7 +242,7 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
     synchronize(ctx.device)
     start = time.perf_counter()
     iterator = iter(loader)
-    totals = torch.zeros(3, device=ctx.device)
+    totals = torch.zeros(4 if coverage_weight else 3, device=ctx.device)
     for i in range(steps):
         if benchmark and i == 3:
             synchronize(ctx.device)
@@ -249,7 +261,10 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
                 labels = labels.to(ctx.device)
             optimizer.zero_grad(set_to_none=True)
             with profile.record_scope("stage2_forward"), amp_autocast(ctx.device):
-                logits, kl = net(images, resolution)
+                if coverage_weight:
+                    logits, kl, peak_kl = net(images, resolution, coverage=True)
+                else:
+                    logits, kl = net(images, resolution)
                 ce = F.cross_entropy(logits.float(), labels)
                 # Keep KL unweighted for reporting and the original graph at unit weight.
                 if map_weight == 0:
@@ -258,6 +273,8 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
                     loss = ce + kl
                 else:
                     loss = ce + map_weight * kl
+                if coverage_weight:
+                    loss = loss + coverage_weight * peak_kl
             with profile.record_scope("stage2_backward"):
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
@@ -269,20 +286,27 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
                 norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
                 scaler.step(optimizer)
                 scaler.update()
-            scores = torch.stack((ce.detach(), kl.detach(), norm.detach())).float()
+            metrics = (ce.detach(), kl.detach(), norm.detach())
+            if coverage_weight:
+                metrics += (peak_kl.detach(),)
+            scores = torch.stack(metrics).float()
             totals += scores
         report = i % 25 == 0 or i + 1 == steps
         perf = tracker.end_step(step, batch, force_sync=report)
         if benchmark and i == 0:
             cold = time.perf_counter() - start
         if report and diagnostic_steps is None:
-            ce_v, kl_v, norm_v = (all_reduce_sum(scores) / ctx.world_size).cpu().tolist()
-            if not all(math.isfinite(x) for x in (ce_v, kl_v, norm_v)):
+            values = (all_reduce_sum(scores) / ctx.world_size).cpu().tolist()
+            if not all(math.isfinite(x) for x in values):
                 raise ValueError(f"Non-finite training metrics at update {step + 1}")
             if ctx.is_main:
-                print(f"update={step + 1} grid={resolution} ce={ce_v:.5f} kl={kl_v:.5f} norm={norm_v:.4f}",
-                      flush=True)
+                ce_v, kl_v, norm_v = values[:3]
+                extra_log = f" coverage_kl={values[3]:.5f}" if coverage_weight else ""
+                print(f"update={step + 1} grid={resolution} ce={ce_v:.5f} kl={kl_v:.5f} "
+                      f"norm={norm_v:.4f}{extra_log}", flush=True)
                 if is_wandb_active(run):
+                    if coverage_weight:
+                        perf["train/coverage_kl"] = values[3]
                     run.log({"updates": step + 1, "train/grid": resolution, "train/ce": ce_v,
                              "train/kl": kl_v, "train/grad_norm": norm_v, **perf})
     averages = (all_reduce_sum(totals) / (steps * ctx.world_size)).cpu().tolist()
@@ -301,6 +325,8 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
         seconds, cold, warm = times.amax(0).tolist()
         extra = dict(first_batch_seconds=cold, warm_seconds=warm,
                      warm_draws_per_second=(steps - 3) * batch / warm)
+    if coverage_weight:
+        extra["coverage_kl"] = averages[3]
     return dict(epoch=epoch + 1, resolution=resolution, train_seconds=seconds,
                 draws_per_second=batch * steps / seconds, ce=averages[0],
                 kl=averages[1], grad_norm=averages[2], **extra)
@@ -383,6 +409,7 @@ def fit(args, ctx, model, train, val, config, run, name):
     if transport is not None and ctx.is_main:
         pairing = _pairing(model, train.sampler, range(first, args.epochs))
     separate = args.profile_after_training
+    coverage_weight = config.get("coverage_weight", 0.0)
     if separate and len(train) < 8:
         raise ValueError("Separate profiling needs three warmup and five active training batches")
     tracker = StepPerfTracker(device=ctx.device, warmup_steps=3, sync_every=25)
@@ -393,7 +420,8 @@ def fit(args, ctx, model, train, val, config, run, name):
         for epoch in range(first, args.epochs):
             resolution = args.final_grid or resolution_at(args.arm, epoch, args.epochs)
             row = train_epoch(net, train, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile,
-                              map_weight=config.get("map_weight", 1.0), benchmark=separate, transport=transport)
+                              map_weight=config.get("map_weight", 1.0), coverage_weight=coverage_weight,
+                              benchmark=separate, transport=transport)
             started = time.perf_counter()
             val_hits = validate(model, val, ctx)
             ade = evaluate_recall(model, ctx, args.ade_root, args.batch_size, args.workers, k=config["k"])
@@ -430,7 +458,8 @@ def fit(args, ctx, model, train, val, config, run, name):
         diagnostic = StepPerfTracker(device=ctx.device, warmup_steps=3)
         with profile:
             train_epoch(net, train, epoch, resolution, optimizer, scaler, ctx, None, diagnostic, profile,
-                        map_weight=config.get("map_weight", 1.0), diagnostic_steps=8, transport=transport)
+                        map_weight=config.get("map_weight", 1.0), coverage_weight=coverage_weight,
+                        diagnostic_steps=8, transport=transport)
         saved = load_state_dict_cpu(args.output / "weights.pt")
         for part in PARTS:
             getattr(model, part).load_state_dict(saved[part])
@@ -494,10 +523,13 @@ def train_stage2(args, ctx):
                   steps_per_epoch=len(train), draws_per_epoch=len(train) * args.batch_size * ctx.world_size,
                   checkpoint_sha256=fingerprint(args.checkpoint))
     name = f"stage2-{args.arm}-seed{args.seed}-lambda{args.map_weight:g}"
-    # Keep the legacy config and input path for commands without either new flag.
-    if args.transport is not None or args.resume_output is not None:
+    # Preserve legacy config and inputs unless explicitly selecting a new training mode.
+    if args.transport is not None or args.resume_output is not None or args.coverage_weight:
         config.update(transport=mode, batch_bytes=training_batch_bytes(mode, args.batch_size))
         name += f"-{mode}"
+    if args.coverage_weight:
+        config.update(coverage_weight=args.coverage_weight, coverage_temperature=COVERAGE_TEMPERATURE)
+        name += f"-coverage{args.coverage_weight:g}"
     if args.fresh_head:
         # Record the actual initialized tensors before logging or restoring a resume.
         model = Stage2Model(args.checkpoint, None, ctx.device, len(info["classes"]), k=config["k"],

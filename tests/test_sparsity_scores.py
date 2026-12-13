@@ -15,11 +15,12 @@ METHODS = ["lookwhere", "lookwhere_nms", "grid", *(f"{name}_d2" for name in HEAD
 CPU = torch.device("cpu")
 
 
-def test_sparsity_releases_graphs_before_tpu_runtime_exit(monkeypatch):
+@pytest.mark.parametrize("study", ["sparsity_study", "coverage_study"])
+def test_study_releases_graphs_before_tpu_runtime_exit(monkeypatch, study):
     events = []
     ctx = SimpleNamespace(backend="tpu_dist", rank=0, device=CPU)
     monkeypatch.setattr(transfer_eval, "init_distributed", lambda: ctx)
-    monkeypatch.setattr(transfer_eval, "parse_args", lambda: SimpleNamespace(sparsity_study=True))
+    monkeypatch.setattr(transfer_eval, "parse_args", lambda: SimpleNamespace(**{study: True}))
     monkeypatch.setattr(transfer_eval, "run_eval", lambda *args: events.append("evaluation"))
     monkeypatch.setattr(transfer_eval, "cleanup_distributed", lambda: events.append("destroy"))
     monkeypatch.setattr(torch.compiler, "reset", lambda: events.append("reset"))
