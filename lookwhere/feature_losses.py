@@ -24,28 +24,26 @@ def cls_loss(student, teacher):
 def dense_features(ids, values, grid=37):
     """Canonical five-neighbor interpolation to flat [B, grid**2, D] in FP32.
 
-    Both selectors supply unique IDs. Choose neighbors by squared distance,
-    then flat ID. A dense weight matrix avoids a [B, 1369, 5, D] gather.
+    Resolve ties by ID before gathering. Keep the weighted sum in FP32
+    elementwise arithmetic, including the backward pass on TPU.
     """
     if (ids.ndim != 2 or values.ndim != 3 or ids.shape != values.shape[:2]
             or ids.size(1) < 5 or grid != 37):
         raise ValueError("Expected aligned [B, K] IDs and [B, K, D] features on grid 37 with K >= 5")
     with torch.autocast(values.device.type, enabled=False):
-        # Keep the reduction order independent of the original selection order.
-        neg_ids, order = (-ids.float()).topk(ids.size(1), dim=1)
-        sites = -neg_ids.to(torch.int32)[:, None, :]
+        sites = ids.to(torch.int32)[:, None, :]
         coords = torch.arange(grid**2, dtype=torch.int32, device=ids.device)[None, :, None]
         dy = coords // grid - sites // grid
         dx = coords % grid - sites % grid
         squared = dy * dy + dx * dx
-        # Every integer key is unique per query and fits exactly in FP32.
+        # Integer priorities are distinct for unique sites and exact in FP32.
         priority = -(squared * (grid**2) + sites).float()
-        cutoff = priority.topk(5, dim=2).values[:, :, -1:]
-        inverse = 1.0 / (squared.float().sqrt() + 1e-8)
-        weights = torch.where(priority >= cutoff, inverse, 0.0)
-        weights = weights / weights.sum(dim=2, keepdim=True)
-        batch = torch.arange(ids.size(0), device=ids.device)[:, None]
-        return torch.bmm(weights, values.float()[batch, order])
+        order = priority.topk(5, dim=2, sorted=True).indices
+        inverse = 1.0 / (squared.float().gather(2, order).sqrt() + 1e-8)
+        weights = inverse / inverse.sum(dim=2, keepdim=True)
+        batch = torch.arange(ids.size(0), device=ids.device)[:, None, None]
+        neighbors = values.float()[batch, order]
+        return (neighbors * weights.unsqueeze(-1)).sum(dim=2)
 
 
 def pat_loss(student, student_ids, teacher, teacher_ids):
