@@ -1,5 +1,7 @@
 """Offline epoch-two replay parity with PR12's classifier and ADE paths."""
 
+from contextlib import contextmanager
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -108,3 +110,30 @@ def test_reject_training_or_empty_batch(model):
         probe.paired_forward(model.train(), images, classify=True)
     with pytest.raises(ValueError, match="batch"):
         probe.paired_forward(model.eval(), images[:0], classify=False)
+
+
+@pytest.mark.parametrize("classify", [False, True], ids=["ade", "imagenette"])
+def test_transport_scopes_preserve_exact_replay(model, monkeypatch, classify):
+    model.eval()
+    images = torch.randn(2, 3, 518, 518, generator=torch.Generator().manual_seed(43))
+    monkeypatch.setattr(probe, "amp_autocast", lambda d: torch.autocast(d.type, dtype=torch.bfloat16))
+    expected = probe.paired_forward(model, images, classify=classify)
+    events = []
+
+    @contextmanager
+    def scope(name):
+        events.append(name)
+        try:
+            yield
+        finally:
+            events.append("end")
+
+    for name in ("selector", "head", "extractor", "classifier"):
+        getattr(model, name).register_forward_pre_hook(lambda _, args, name=name: events.append(name))
+    actual = probe.paired_forward(model, images, classify=classify, scope=scope)
+    sequence = ["transport_selector", "selector", "head", "head", "end"]
+    if classify:
+        for resolution in (18, 37):
+            sequence.extend([f"transport_extractor{resolution}", "extractor", "classifier", "end"])
+    assert events == sequence
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

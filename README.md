@@ -1022,6 +1022,55 @@ XProf samples rank zero during Imagenette after three warm-up batches.
 ADE skips the classifier. W&B records both grid scores, charts, timings,
 the profile and the per-image JSON. No new weights are produced.
 
+### Benchmark FP32 versus uint8 image transfer
+
+Use the progressive seed-42 epoch-two checkpoint and the matching four-chip
+replay above. Compare normalized FP32 input (A) with cropped uint8 RGB (B).
+The latter reconstructs FP32 values on device by looking up the exact CPU
+normalization of each channel and byte value. The transport check exercises
+all 256 levels before timing. The 16-image payload per chip is 49.13 MiB
+for FP32 and 12.28 MiB for uint8. This benchmark leaves training unchanged.
+
+On the prepared host, set the first two paths to your completed training
+and replay outputs. Select a fresh output directory for the four runs.
+
+```bash
+set -e
+source_dir=personal/stage2-pilot/progressive
+reference=personal/transition-seed42/progressive/metrics.json
+out=personal/transport-seed42
+mkdir "$out"
+export SOFTWHERE_BACKEND=tpu OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+export WANDB_GROUP=transport-seed42 SOFTWHERE_XPROF=1
+for trial in a1 b1 b2 a2; do
+  mode=fp32
+  if [[ "$trial" == b* ]]; then mode=uint8; fi
+  ./tpu/run_tpu_dist.sh lookwhere/stage2_transport.py \
+    --transport "$mode" --repeat "${trial:1}" --source "$source_dir" \
+    --reference "$reference" --output "$out/$trial" --workers 4 --batch-size 16
+done
+uv run --no-sync python lookwhere/transport_stats.py "$out" \
+  --reference "$reference" > "$out/comparison.json"
+```
+
+- The measured pass starts a fresh loader after three warm-up batches per
+  split. It includes iterator startup, decoding, cropping, transport, both
+  grids, CPU selection, verification hashes and the final row reduction.
+  The first-batch timings are separate and can benefit from an existing cache.
+- Divide 5,925 unique images by the sum of the slowest rank times for the
+  two full splits. Compare A then B and B then A to expose order effects.
+  The pooled rate divides total images by total time. Two repeats show
+  variability but cannot estimate a reliable confidence interval.
+- The separate Imagenette diagnostic synchronizes each stage. Its five
+  rank-zero XProf steps follow three warm-ups. Use them for loader, copy,
+  normalization and model timing. Use the unprofiled pass for speedups.
+  The FP32 loader already includes normalization.
+- Each run must reproduce the reference per-image measurements. Compare
+  hashes of ordered patch IDs, predictions and KL across all four trials.
+  The comparison exits nonzero on a mismatch or if either split or the
+  combined workload fails to improve in either order. A positive result
+  applies to this specific evaluation setup. Test training independently.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:

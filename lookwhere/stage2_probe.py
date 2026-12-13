@@ -1,5 +1,7 @@
 """Paired epoch-two replay of the Stage 2 resolution change, without updates."""
 
+from contextlib import nullcontext
+
 import torch
 import torch.nn.functional as F
 
@@ -9,20 +11,24 @@ from stage2_model import _GRID, _keep_gate
 
 
 @torch.no_grad()
-def paired_forward(model, images, *, classify):
+def paired_forward(model, images, *, classify, scope=None):
     """Return CPU selections and spatial KL per image, plus optional class IDs.
 
     Both grids share frozen tokens. Keep the original batch size, NMS order
     and gate on each independent classifier call for parity with Stage2Model.
+    An optional scope(name) context manager controls diagnostic timing and sync.
     """
     batch = len(images)
     if model.training or not batch or type(model.k) is not int or not 1 <= model.k <= _GRID**2:
         raise ValueError("Expected an eval model, nonempty batch and valid patch budget")
 
+    if scope is None:
+        scope = nullcontext
     with torch.autocast(images.device.type, enabled=False):
-        teacher = model.selector(images.float(), fp32_resize=True)
-        mlp = teacher["selector_map"]
-        maps = [model.maps(teacher["patch_tokens"], r) for r in (18, 37)]
+        with scope("transport_selector"):
+            teacher = model.selector(images.float(), fp32_resize=True)
+            mlp = teacher["selector_map"]
+            maps = [model.maps(teacher["patch_tokens"], r) for r in (18, 37)]
         if (mlp.shape != (batch, _GRID**2) or mlp.dtype != torch.float32 or
                 any(m.shape != (batch, 4, _GRID**2) or m.dtype != torch.float32 for m in maps)):
             raise ValueError("Expected one FP32 teacher map and four FP32 student maps per grid")
@@ -44,7 +50,7 @@ def paired_forward(model, images, *, classify):
             if classify:
                 indices = ids.to(images.device)
                 gate = _keep_gate(scores, indices)
-                with amp_autocast(images.device):
+                with scope(f"transport_extractor{r}"), amp_autocast(images.device):
                     cls = model.extractor(
                         images, teacher["prefix_tokens"], indices, return_only_cls=True, keep_gate=gate,
                     )

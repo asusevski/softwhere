@@ -19,6 +19,8 @@ _VAL_IMAGES = 2000
 
 
 class _Validation(Dataset):
+    padding_dtype = torch.float32
+
     def __init__(self, root):
         folder = Path(root) / "images" / "validation"
         masks = Path(root) / "annotations" / "validation"
@@ -35,7 +37,7 @@ class _Validation(Dataset):
 
     def __getitem__(self, row):
         if row >= len(self):  # Static padding without reading or counting a real row twice.
-            return torch.zeros(3, DEFAULT_HIGH_RES, DEFAULT_HIGH_RES), row, []
+            return torch.zeros(3, DEFAULT_HIGH_RES, DEFAULT_HIGH_RES, dtype=self.padding_dtype), row, []
         with Image.open(self.images[row]) as rgb, Image.open(self.masks[row]) as mask:
             if rgb.size != mask.size:
                 raise ValueError(f"Image and mask sizes differ for {self.images[row].name}")
