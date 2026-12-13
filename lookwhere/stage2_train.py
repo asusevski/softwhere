@@ -50,7 +50,14 @@ def parse_args(argv=None):
                         help="Weight on spatial KL in CE + weight * KL (0 trains with CE alone)")
     parser.add_argument("--epochs", type=int, default=3, help="Positive multiple of three")
     parser.add_argument("--resume", type=Path, help="Resume an epoch boundary in a new output directory")
+    parser.add_argument("--final-grid", type=int, choices=(18, 37),
+                        help="Branch from progressive epoch two. Validation always uses grid 37.")
     args = parser.parse_args(argv)
+    if args.final_grid is not None:
+        if args.resume is None or args.arm != "progressive" or args.epochs != 3:
+            parser.error("--final-grid requires --resume, --arm progressive and --epochs 3")
+        if args.fresh_head or args.foveas != 4 or args.map_weight != 1.0:
+            parser.error("--final-grid requires the original warm four-map head and unit KL weight")
     if args.fresh_head:
         args.head = None
     elif args.foveas != 4:
@@ -100,11 +107,75 @@ def validate(model, loader, ctx):
     return hits.tolist()
 
 
+def _check_branch(state, config, model, optimizer, scaler, ctx):
+    """Check a complete epoch-two save before changing any live training state."""
+    required = {"config", "history", "weights", "optimizer", "scaler", "rng"}
+    if not isinstance(state, dict) or set(state) != required:
+        raise ValueError("Expected a complete Stage 2 resume checkpoint")
+    source = {k: v for k, v in config.items() if k not in ("final_grid", "resume_sha256")}
+    # JSON also distinguishes False from 0 and 1.0 from 1 in these scalar configs.
+    if (type(config["final_grid"]) is not int or config["final_grid"] not in (18, 37)
+            or source["arm"] != "progressive" or source["epochs"] != 3
+            or json.dumps(state["config"], sort_keys=True) != json.dumps(source, sort_keys=True)):
+        raise ValueError("Branch requires the identical original progressive config")
+    history = state["history"]
+    if (not isinstance(history, list) or len(history) != 2
+            or any(not isinstance(row, dict) or type(row.get("epoch")) is not int
+                   or type(row.get("resolution")) is not int or row["epoch"] != i
+                   or row["resolution"] != grid for i, (row, grid) in enumerate(zip(history, (6, 18)), 1))):
+        raise ValueError("Expected progressive epoch-two history at grids 6 and 18")
+
+    weights = state["weights"]
+    if not isinstance(weights, dict) or set(weights) != set(PARTS):
+        raise ValueError("Expected head, extractor and classifier weights")
+    for name in PARTS:
+        expected = getattr(model, name).state_dict()
+        saved = weights[name]
+        if (not isinstance(saved, dict) or saved.keys() != expected.keys()
+                or any(not isinstance(saved[k], torch.Tensor) or saved[k].shape != t.shape
+                       or saved[k].dtype != t.dtype for k, t in expected.items())):
+            raise ValueError(f"Incompatible branch weights for {name}")
+
+    # History alone cannot establish that the optimizer also finished epoch two.
+    opt = state["optimizer"]
+    groups = optimizer.state_dict()["param_groups"]
+    if (not isinstance(opt, dict) or opt.get("param_groups") != groups
+            or not isinstance(opt.get("state"), dict) or opt["state"].keys() != set(groups[0]["params"])):
+        raise ValueError("Incompatible branch AdamW state")
+    for idx, param in zip(groups[0]["params"], optimizer.param_groups[0]["params"], strict=True):
+        saved = opt["state"][idx]
+        if (not isinstance(saved, dict) or not isinstance(saved.get("step"), torch.Tensor)
+                or saved["step"].numel() != 1 or saved["step"].item() != 2 * source["steps_per_epoch"]
+                or any(not isinstance(saved.get(k), torch.Tensor) or saved[k].shape != param.shape
+                       for k in ("exp_avg", "exp_avg_sq"))):
+            raise ValueError("Expected AdamW moments and steps from epoch two")
+    if not isinstance(state["scaler"], dict) or state["scaler"].keys() != scaler.state_dict().keys():
+        raise ValueError("Incompatible branch scaler state")
+    rng = state["rng"]
+    if not isinstance(rng, list) or len(rng) != ctx.world_size:
+        raise ValueError("Missing branch rank RNG states")
+    probe = torch.Generator(device="cpu")
+    for rank in rng:
+        if (not isinstance(rank, dict) or "cpu" not in rank
+                or any(not isinstance(t, torch.Tensor) or t.dtype != torch.uint8 or t.ndim != 1
+                       or not t.numel() for t in rank.values())):
+            raise ValueError("Invalid branch rank RNG states")
+        try:
+            probe.set_state(rank["cpu"])
+        except RuntimeError as exc:
+            raise ValueError("Invalid branch CPU RNG state") from exc
+
+
 def restore(path, config, model, optimizer, scaler, ctx):
+    branch = "final_grid" in config
+    if branch and (path is None or fingerprint(path) != config.get("resume_sha256")):
+        raise ValueError("Missing or mismatched branch resume SHA-256")
     if path is None:
         return []
     state = load_state_dict_cpu(path)
-    if state["config"] != config:
+    if branch:
+        _check_branch(state, config, model, optimizer, scaler, ctx)
+    elif state["config"] != config:
         raise ValueError("Resume requires identical training data, initialization and schedule")
     history = state["history"]
     if not 0 < len(history) < config["epochs"] or len(state["rng"]) != ctx.world_size:
@@ -186,6 +257,8 @@ def fit(args, ctx, model, train, val, config, run, name):
     if ctx.enabled:
         ids = [ctx.local_rank] if ctx.device.type == "cuda" else None
         net = DistributedDataParallel(model, device_ids=ids, broadcast_buffers=False)
+    if args.final_grid != config.get("final_grid"):
+        raise ValueError("Final grid must match the recorded branch config")
     history = restore(args.resume, config, model, optimizer, scaler, ctx)
     first = len(history)
     tracker = StepPerfTracker(device=ctx.device, warmup_steps=3, sync_every=25)
@@ -194,7 +267,7 @@ def fit(args, ctx, model, train, val, config, run, name):
                            enabled=None if ctx.is_main and len(train) > 3 else False)
     with profile:
         for epoch in range(first, args.epochs):
-            resolution = resolution_at(args.arm, epoch, args.epochs)
+            resolution = args.final_grid or resolution_at(args.arm, epoch, args.epochs)
             row = train_epoch(net, train, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile,
                               map_weight=config.get("map_weight", 1.0))
             started = time.perf_counter()
@@ -226,14 +299,22 @@ def fit(args, ctx, model, train, val, config, run, name):
 
     if not ctx.is_main:
         return
-    seconds = sum(r["train_seconds"] for r in history)
+    timed = history[first:] if args.final_grid is not None else history
+    seconds = sum(r["train_seconds"] for r in timed)
     final = {
         "final/val_top1_pct": row["val_top1_pct"],
         "final/ade_small_recall_pct": row["ade_small_recall_pct"],
         "final/nms_small_recall_pct": row["nms_small_recall_pct"],
         "final/train_seconds": seconds,
-        "final/draws_per_second": args.epochs * config["draws_per_epoch"] / seconds,
+        "final/draws_per_second": len(timed) * config["draws_per_epoch"] / seconds,
     }
+    if args.final_grid is not None:
+        crowded = [i for i, total in enumerate(ade["totals"]) if total >= 6]
+        hits = sum(ade["hits"][i] for i in crowded)
+        total = sum(ade["totals"][i] for i in crowded)
+        final.update({"final/ade_crowded_images": len(crowded), "final/ade_crowded_hits": hits,
+                      "final/ade_crowded_components": total,
+                      "final/ade_crowded_recall_pct": 100 * hits / total if total else 0.0})
     if args.fresh_head:
         final.update({f"final/ade_{key}": ade[key] for key in DIAGNOSTIC_FIELDS})
     weights_path = args.output / "weights.pt"
@@ -275,6 +356,9 @@ def train_stage2(args, ctx):
         name += f"-fresh-s{args.foveas}"
     else:
         config["head_sha256"] = fingerprint(args.head)
+    if args.final_grid is not None:
+        config.update(final_grid=args.final_grid, resume_sha256=fingerprint(args.resume))
+        name += f"-g{args.final_grid}r{args.seed}"
     with init_wandb_run(name=name, job_type="stage2", device=ctx.device, config=config,
                         tags=["imagenette", "curriculum", args.arm], enabled=ctx.is_main) as run:
         if args.fresh_head:
