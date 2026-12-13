@@ -60,3 +60,33 @@ def test_full_split_reconstruction_and_rejection_of_swapped_or_partial_shards():
     parts[1]["reference"].pop()
     with pytest.raises(ValueError, match="Incomplete"):
         lt.combine(parts, ["k16"])
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_fp32_probe_restores_matmul_precision_before_bf16_and_on_error(monkeypatch, fail):
+    from types import SimpleNamespace
+
+    precision = ["medium"]
+    monkeypatch.setattr(torch, "get_float32_matmul_precision", lambda: precision[0])
+    monkeypatch.setattr(torch, "set_float32_matmul_precision", lambda v: precision.__setitem__(0, v))
+    seen = []
+
+    def select(images):
+        seen.append(precision[0])
+        if fail:
+            raise ValueError("probe error")
+        return None, torch.ones(1, 1369)
+
+    monkeypatch.setattr(lt, "classify", lambda *args: torch.ones(1, 1000))
+    monkeypatch.setattr(lt, "policies", lambda *args: {
+        m: [(list(range(72)), False)] for m in ("k72", *lt.METHODS["native"])})
+    args = (SimpleNamespace(select=select), torch.zeros(1), torch.tensor([0]),
+            SimpleNamespace(device=torch.device("cpu"), rank=0))
+    if fail:
+        with pytest.raises(ValueError, match="probe error"):
+            lt.parity_probe(*args)
+        assert seen == ["highest"]
+    else:
+        assert lt.parity_probe(*args)["padding_max_abs"] == 0
+        assert seen == ["highest", "medium"]
+    assert precision == ["medium"]

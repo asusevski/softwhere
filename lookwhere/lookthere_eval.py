@@ -86,11 +86,18 @@ def classify(model, images, prefix, ids, capacity):
 def parity_probe(model, images, rows, ctx):
     """Measure precision sensitivity on the first local batch outside scoring."""
     features = images.to(ctx.device)
-    prefix, logits = model.select(features)
-    chosen = policies(logits, rows, model)
-    sites = [s[0] for s in chosen["k72"]]
-    exact = classify(model, features, prefix, sites, 72)
-    padded = classify(model, features, prefix, sites, 256)
+    # On TorchTPU, disabling autocast alone leaves FP32 matmuls at medium
+    # precision. Use the full precision reference only for this untimed probe.
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        prefix, logits = model.select(features)
+        chosen = policies(logits, rows, model)
+        sites = [s[0] for s in chosen["k72"]]
+        exact = classify(model, features, prefix, sites, 72)
+        padded = classify(model, features, prefix, sites, 256)
+    finally:
+        torch.set_float32_matmul_precision(previous)
     if not torch.allclose(exact, padded, rtol=0.005, atol=0.02) or not torch.equal(
             exact.argmax(1), padded.argmax(1)):
         raise ValueError("FP32 mask padding changed classifier results")
@@ -243,6 +250,7 @@ def evaluate(args, ctx):
         raise ValueError("Use four TPU ranks")
     if get_amp_dtype(ctx.device) != torch.bfloat16:
         raise ValueError("LookThere requires BF16 autocast")
+    torch.set_float32_matmul_precision("medium")
     seed_all(42, ctx.device)
     if fingerprint(args.audit) != AUDIT or fingerprint(args.reference) != REFERENCE:
         raise ValueError("Unexpected HR audit or reference SHA-256")
