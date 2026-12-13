@@ -74,6 +74,9 @@ def test_two_branches_share_state_and_validate_at_37(weights, root, split, tmp_p
     resume = tmp_path / "p42" / "resume.pt"
     digest = train.fingerprint(resume)
     steps = old["config"]["steps_per_epoch"]
+    assert [(row["train/step"], row["updates"]) for row in logs if "train/ce" in row] == [
+        (index, index) for epoch in range(3) for index in (epoch * steps + 1, (epoch + 1) * steps)
+    ]
     for grid in (37, 18):
         report, trained = run(f"g{grid}r42", "--resume", str(resume), "--final-grid", str(grid))
         assert report["config"] == dict(old["config"], final_grid=grid, resume_sha256=digest)
@@ -83,6 +86,7 @@ def test_two_branches_share_state_and_validate_at_37(weights, root, split, tmp_p
         assert [g for training, g in resolutions if not training] == [37] * 6  # 3 batches per split
         assert profiles[-1] == (steps, steps, 3)
         assert [x["updates"] for x in logs if "updates" in x] == [2 * steps + 1, 3 * steps]
+        assert [x["train/step"] for x in logs if "train/ce" in x] == [2 * steps + 1, 3 * steps]
         assert f"g{grid}r42" in names[-1]
         assert report["final"]["final/train_seconds"] == report["history"][-1]["train_seconds"]
         assert report["final"]["final/draws_per_second"] == report["history"][-1]["draws_per_second"]

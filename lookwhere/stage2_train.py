@@ -315,7 +315,9 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
                 if is_wandb_active(run):
                     if coverage_weight:
                         perf["train/coverage_kl"] = values[3]
-                    run.log({"updates": step + 1, "train/grid": resolution, "train/ce": ce_v,
+                    # W&B uses train/step as the shared x-axis for train/* and step timings.
+                    run.log({"updates": step + 1, "train/step": step + 1,
+                             "train/grid": resolution, "train/ce": ce_v,
                              "train/kl": kl_v, "train/grad_norm": norm_v, **perf})
     averages = (all_reduce_sum(totals) / (steps * ctx.world_size)).cpu().tolist()
     if not all(math.isfinite(x) for x in averages):
