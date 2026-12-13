@@ -331,6 +331,13 @@ class StepPerfTracker:
     _window_first_image: int = 0
     _window_end: float | None = None
 
+    _loop_stop: float | None = None
+
+    def stop(self) -> None:
+        """Close the measured interval before separate profiling, saving or scoring."""
+        if self._loop_stop is None:
+            self._loop_stop = time.perf_counter()
+
     def start_step(self, *, measure_from: int | None = None) -> None:
         # Start after profiler teardown. Avoid per-step synchronization in the window.
         if measure_from is not None and len(self.step_indices) == measure_from:
@@ -358,7 +365,7 @@ class StepPerfTracker:
     def summary(self) -> dict[str, float]:
         if not self.step_ms:
             return {}
-        total_wall = max(time.perf_counter() - self._loop_start, 1e-9)
+        total_wall = max((self._loop_stop or time.perf_counter()) - self._loop_start, 1e-9)
         arr = np.asarray(self.step_ms, dtype=np.float64)
         steady = arr[self.warmup_steps :] if len(arr) > self.warmup_steps else arr
         ips_arr = np.asarray(self.imgs_per_sec, dtype=np.float64)
