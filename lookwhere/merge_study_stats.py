@@ -27,7 +27,7 @@ else:
 _ORDER = ("seq_hr72", "merge_hr72", "merge_ade72", "seq_ade72")
 _PR27 = "1aae8d8be2176647bd4311cb7adf1a8443e9c946"
 # Byte digests of PR26/27 inputs.sha256 and their respective outputs.sha256.
-# Pinning the complete manifests also authenticates the original head and fit
+# Pinning the complete manifests also checks the original head and fit
 # report hashes that are absent from the transfer configs.
 _MANIFESTS = {
     "inputs": "e2208dd8efb2bf9096d1ae07d2e9d56709dbc866d1f16366917547abf4155100",
@@ -161,9 +161,9 @@ def _check_quota(name, fields):
 def _selection(line, role, method, image, row):
     """Verify ordered patch geometry and reconstruct the unique pre-D2 quota sites."""
     where = f"{role}/{method} image {image}"
-    pairs = json.loads(line, object_pairs_hook=list)
-    record = dict(pairs)
-    _require(len(pairs) == len(_RECORD) and record.keys() == _RECORD and record["method"] == method
+    # Checking both field count and keys prevents duplicate fields from silently overwriting evidence.
+    record = json.loads(line, object_pairs_hook=lambda pairs: dict(pairs) if len(pairs) == len(_RECORD) else None)
+    _require(isinstance(record, dict) and record.keys() == _RECORD and record["method"] == method
              and type(record["image"]) is int and record["image"] == image, where + ": selection schema or order")
     _digest(record["maps_sha256"], where + " maps_sha256")
 
@@ -202,16 +202,20 @@ def _audit(root, rows):
         order = ((m, i) for start in range(rank, 2000, 64) for m in quota._HEADS
                  for i in range(start, min(start + 64, 2000), 4))
         with (root / roles[0] / filename).open("rb") as seq, (root / roles[1] / filename).open("rb") as merge:
-            for (method, image), a, b in zip(order, seq, merge, strict=True):
-                left, right = (rows[role][method] for role in roles)
-                h1, q1, p1 = _selection(a, roles[0], method, image, left)
-                h2, q2, p2 = _selection(b, roles[1], method, image, right)
+            for method, image in order:
                 where = f"{filename}/{method} image {image}"
-                _require(h1 == h2 and q1 == q2, where + ": FP32 map hash or quota union mismatch")
-                changed = len(p1 - p2)
+                a, b = seq.readline(), merge.readline()
+                _require(a and b, where + ": missing selection")
+                left, right = (rows[role][method] for role in roles)
+                seq_hash, seq_quota, seq_ids = _selection(a, roles[0], method, image, left)
+                alt_hash, alt_quota, alt_ids = _selection(b, roles[1], method, image, right)
+                _require(seq_hash == alt_hash, where + ": FP32 map hash mismatch")
+                _require(seq_quota == alt_quota, where + ": quota union mismatch")
+                changed = len(seq_ids - alt_ids)
                 for key in ("spatial_hits", "spatial_teacher_overlap", "spatial_retained_teacher_hits"):
                     _require(abs(left[key][image] - right[key][image]) <= changed,
                              where + ": impossible change in " + key)
+            _require(not seq.readline() and not merge.readline(), filename + ": extra selection rows")
 
 
 def _spatial(rows, results, scores, rates):

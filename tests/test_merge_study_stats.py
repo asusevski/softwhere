@@ -36,8 +36,9 @@ def _record(merged=False):
     edge = [37 * y + 35 for y in (1, 3, 5, 7)]
     selected = common + (edge if merged else [p - 1 for p in edge])
     initial = set(common[:46] + [p - 37 for p in common[:20]] + edge)
+    owners = list(range(4)) * 18 if merged else [i // 18 for i in range(72)]
     return dict(method="f42_d2", image=0, maps_sha256=_hash("maps"), selected=selected,
-                owners=[i // 18 for i in range(72)], dropped=sorted(initial - set(selected)),
+                owners=owners, dropped=sorted(initial - set(selected)),
                 replacements=sorted(set(selected) - initial))
 
 
@@ -207,7 +208,8 @@ def test_reject_wrong_crowded_mask_or_component_count(change):
 
 
 @pytest.mark.parametrize("fault,pattern", [
-    ("rank", "JSONLs"), ("truncated", "zip"), ("order", "selection schema or order"),
+    ("rank", "JSONLs"), ("truncated", "selections-0.jsonl/f42_d2 image 4: missing selection"),
+    ("order", "selection schema or order"),
     ("hash", "map hash"), ("quota", "18 picks"), ("sequential", "specified order"),
     ("outside", "invalid selected"), ("duplicate", "D2 collision"), ("diagonal", "D2 collision"),
     ("union", "quota union mismatch"), ("replacement", "invalid drops or replacements"),
