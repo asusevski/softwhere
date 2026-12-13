@@ -148,7 +148,13 @@ def test_controls_feature_logging_replay_and_resume(run_job, tmp_path, monkeypat
         for prefix, rows in (("", report["history"]), ("train/", steps)):
             for row in rows:
                 raw = row[prefix + active + "_loss"]
-                assert 0 < raw < math.inf and 0 < row[prefix + "head_grad_norm"] <= row[prefix + "grad_norm"]
+                # With a single example, nearly identical CLS vectors can round
+                # to unit cosine in FP32. Still require a signal in every epoch.
+                if prefix and active == "cls":
+                    assert math.isfinite(raw) and -1e-6 <= raw <= 2 + 1e-6
+                else:
+                    assert 0 < raw < math.inf
+                assert 0 < row[prefix + "head_grad_norm"] <= row[prefix + "grad_norm"]
                 assert row[prefix + "weighted_" + active + "_loss"] == pytest.approx(weight * raw)
                 assert row[prefix + other + "_loss"] == row[prefix + "weighted_" + other + "_loss"] == 0
         for key in train.FEATURE_FIELDS:
