@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,6 +9,37 @@ from torch.utils.data import TensorDataset
 
 from device_utils import init_distributed
 import transfer_eval as te
+
+
+def test_stage2_sources_and_distances():
+    cli = ["--task", "hr", "--output", "out"]
+    sources = ["--stage2-source", "f42=a", "--stage2-source", "f43=b"]
+    opts = te.parse_args(cli + sources)
+    assert opts.stage2_source == {"f42": Path("a"), "f43": Path("b")}
+    assert opts.spacing_control and opts.distances == [2]
+    for bad in (["--distances", "1"], sources + ["--distances", "1", "1"],
+                sources + ["--budgets", "64"], sources + ["--baseline", "x"],
+                sources + ["--stage2-source", "f42=c"], ["--stage2-source", "lookwhere=a"]):
+        with pytest.raises(SystemExit):
+            te.parse_args(cli + bad)
+
+
+def test_stage2_compares_against_matching_distance_and_grid(monkeypatch):
+    methods = ["lookwhere", "lookwhere_nms", "grid", "lookwhere_d3", "f42_d1", "f42_d2", "f42_d3"]
+
+    def score(task, features, labels, train_count, *, per_image):
+        per_image.update(correct=features[:, 0], queries=torch.full((3,), 10))
+        return {}
+
+    monkeypatch.setattr(te, "score_transfer", score)
+    features = {f"{method}_k72": torch.full((4, 1), i) for i, method in enumerate(methods)}
+    config = dict(images=3, task="ade", train_count=1, budgets=[72], seed=42, spacing_control=True,
+                  stage2={"f42": {}}, methods=methods)
+    report = te.evaluate([dict(features, labels=torch.zeros(4))], config)
+    for i, ref in enumerate([0, 1, 3]):
+        result = report[f"f42_d{i+1}_k72"]
+        assert result["vs_nms_gain_pp"] == (i+4-ref)*10
+        assert result["vs_grid_gain_pp"] == (i+2)*10
 
 
 @pytest.mark.parametrize("n,batch,world", [(9, 4, 4), (3, 1, 4), (32, 4, 4), (5, 4, 1)])
