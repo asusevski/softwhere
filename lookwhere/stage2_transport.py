@@ -10,11 +10,11 @@ import torch
 import torch.distributed as dist
 
 from device_utils import all_reduce_sum, cleanup_distributed, init_distributed, synchronize
-from image_transport import ImageTransport, byte_transform
+from image_transport import ImageTransport, bf16_transform, byte_transform
 from softwhere_experiment_utils import DEFAULT_HIGH_RES
 from stage2_probe import paired_forward
 from stage2_transition import (
-    check_replay, measure, pad_images, parse_args, prepare_replay, replay_parser, save_replay,
+    check_replay, measure, pad_images, parse_args as parse_replay, prepare_replay, replay_parser, save_replay,
 )
 from stage2_transition_stats import summarize
 from wandb_xprof import (
@@ -61,7 +61,7 @@ def gather_evidence(ctx, cold, elapsed, digest):
 
 
 def benchmark(model, val, masks, ctx, transport, batch_bytes):
-    timing, rank_seconds, digests, datasets = {}, {}, {}, {}
+    timing, rank_seconds, digests, datasets, evidence = {}, {}, {}, {}, {}
     for name, loader in (("imagenette", val), ("ade", masks)):
         classify = name == "imagenette"
         cold, size = warmup(model, loader, ctx, transport, classify)
@@ -69,8 +69,9 @@ def benchmark(model, val, masks, ctx, transport, batch_bytes):
             raise ValueError("Unexpected image payload size")
         align(ctx)
         digest = hashlib.sha256()
+        evidence[name] = {}
         datasets[name], elapsed = measure(model, loader, ctx, classify=classify, transport=transport,
-                                          digest=digest)
+                                          digest=digest, evidence=evidence[name])
         first, ranks, digests[name] = gather_evidence(ctx, cold, elapsed, digest)
         rank_seconds[name] = ranks
         timing[f"{name}_first_batch_seconds"] = first
@@ -79,7 +80,7 @@ def benchmark(model, val, masks, ctx, transport, batch_bytes):
     timing["combined_images_per_second"] = (
         (len(val.dataset) + len(masks.dataset)) / (timing["imagenette_seconds"] + timing["ade_seconds"])
     )
-    return dict(**datasets, timing=timing, rank_seconds=rank_seconds, digests=digests)
+    return dict(**datasets, timing=timing, rank_seconds=rank_seconds, digests=digests, evidence=evidence)
 
 
 @torch.no_grad()
@@ -115,30 +116,67 @@ def diagnose(model, val, ctx, transport, name):
     return profile, tracker
 
 
+def check_measurements(source, ref, result, *, transport):
+    """The original transition has correctness, not predicted classes or ordered IDs.
+
+    Compare its rows directly. New trials also save predictions and per-row
+    ordered ID hashes for exact comparison against a concurrent FP32 trial.
+    """
+    if transport not in ("fp32", "uint8", "bf16"):
+        raise ValueError("Unknown transport mode")
+    if transport != "bf16":
+        check_replay(source, result["imagenette"], result["ade"])
+    if result["ade"]["totals"] != ref["ade"]["totals"]:
+        raise ValueError("ADE component totals differ from the original replay")
+    changes = {}
+    for split in ("imagenette", "ade"):
+        actual, old = result[split], ref[split]
+        if transport != "bf16" and actual != old:
+            raise ValueError(f"{split} per-image measurements differ from the original replay")
+        count = ref["config"]["val_count" if split == "imagenette" else "ade_count"]
+        if actual.keys() != old.keys() or any(len(col) != count for col in (*actual.values(), *old.values())):
+            raise ValueError(f"Incomplete {split} replay rows")
+        changes[split] = {}
+        for key, values in actual.items():
+            deltas = [a - b for a, b in zip(values, old[key], strict=True)]
+            changes[split][key] = dict(changed=sum(x != 0 for x in deltas), sum_delta=sum(deltas),
+                                      max_abs_delta=max(map(abs, deltas)))
+    return changes
+
+
+def configure_transport(mode, ctx, val, masks):
+    transport = ImageTransport(mode, ctx.device)
+    transport.verify()
+    if mode != "fp32":
+        transform = byte_transform if mode == "uint8" else bf16_transform
+        val.dataset.transform = transform()
+        masks.dataset.transform = transform()
+        masks.dataset.padding_dtype = transport.dtype
+    return transport
+
+
 def evaluate(args, ctx):
     source, config, model, val, masks = prepare_replay(args, ctx)
     ref = json.loads(args.reference.read_text())
     if config != ref["config"] or source["history"][:2] != ref["history"]:
         raise ValueError("Reference must match the source, device and batch settings")
+    check_replay(source, ref["imagenette"], ref["ade"])
     if len(val) < WARMUP + PROFILE_STEPS or len(masks) < WARMUP:
         raise ValueError("Insufficient data for warmup and profiling")
 
-    transport = ImageTransport(args.transport, ctx.device)
-    transport.verify()
-    if args.transport == "uint8":
-        val.dataset.transform = byte_transform()
-        masks.dataset.transform = byte_transform()
-        masks.dataset.padding_dtype = torch.uint8
-    batch_bytes = args.batch_size * 3 * DEFAULT_HIGH_RES**2 * (1 if args.transport == "uint8" else 4)
+    model.native_nms = args.native_nms
+    transport = configure_transport(args.transport, ctx, val, masks)
+    batch_bytes = args.batch_size * 3 * DEFAULT_HIGH_RES**2 * transport.dtype.itemsize
     config.update(transport=args.transport, repeat=args.repeat, batch_bytes=batch_bytes, warmup_steps=WARMUP)
-    name = f"transport-{args.transport}-{args.repeat}"
+    # Preserve the original FP32 and byte protocol configuration by default.
+    if args.native_nms:
+        config["native_nms"] = True
+    suffix = "-native" if args.native_nms else ""
+    name = f"transport-{args.transport}{suffix}-{args.repeat}"
     with init_wandb_run(name=name, job_type="transport", device=ctx.device, config=config,
                         tags=["imagenette", "ade20k", args.transport], enabled=ctx.is_main) as run:
         result = benchmark(model, val, masks, ctx, transport, batch_bytes)
-        check_replay(source, result["imagenette"], result["ade"])
-        for split in ("imagenette", "ade"):
-            if result[split] != ref[split]:
-                raise ValueError(f"{split} per-image measurements differ from the original replay")
+        result["reference_drift"] = check_measurements(source, ref, result, transport=args.transport)
         profile, tracker = diagnose(model, val, ctx, transport, name)
         if ctx.is_main:
             summary = summarize(result["imagenette"], result["ade"], seed=config["seed"], k=model.k)
@@ -148,12 +186,17 @@ def evaluate(args, ctx):
             print(json.dumps(result["timing"]), flush=True)
 
 
-def main():
+def parse_args(argv=None):
     parser = replay_parser(__doc__)
     parser.add_argument("--reference", type=Path, required=True, help="Original replay metrics.json")
-    parser.add_argument("--transport", choices=("fp32", "uint8"), required=True)
+    parser.add_argument("--transport", choices=("fp32", "uint8", "bf16"), required=True)
+    parser.add_argument("--native-nms", action="store_true", help="Select ordered patches directly on device")
     parser.add_argument("--repeat", type=int, choices=(1, 2), required=True)
-    args = parse_args(parser=parser)
+    return parse_replay(argv, parser=parser)
+
+
+def main():
+    args = parse_args()
     ctx = init_distributed()
     try:
         evaluate(args, ctx)

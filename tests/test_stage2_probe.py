@@ -131,7 +131,7 @@ def test_transport_scopes_preserve_exact_replay(model, monkeypatch, classify):
     for name in ("selector", "head", "extractor", "classifier"):
         getattr(model, name).register_forward_pre_hook(lambda _, args, name=name: events.append(name))
     actual = probe.paired_forward(model, images, classify=classify, scope=scope)
-    sequence = ["transport_selector", "selector", "head", "head", "end"]
+    sequence = ["transport_selector", "selector", "head", "head", "end", "transport_nms", "end"]
     if classify:
         for resolution in (18, 37):
             sequence.extend([f"transport_extractor{resolution}", "extractor", "classifier", "end"])

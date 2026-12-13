@@ -49,6 +49,11 @@ def parse_args(argv=None):
     parser.add_argument("--batch-size", type=int, default=16, help="Per chip")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--score-threads", type=int, help="CPU threads per rank during kNN scoring")
+    parser.add_argument("--native-nms", action="store_true", help="Select Stage 2 patches on the model device")
+    scoring = parser.add_mutually_exclusive_group()
+    scoring.add_argument("--native-knn", action="store_true", help="Run neighbor search on the model device")
+    scoring.add_argument("--compare-knn", action="store_true",
+                         help="Compare CPU and device scoring on one Stage 2 head and three controls")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, help="Smoke test only, images per split")
     args = parser.parse_args(argv)
@@ -68,6 +73,11 @@ def parse_args(argv=None):
         args.stage2_source = sources
     elif args.distances is not None:
         parser.error("--distances requires --stage2-source")
+    if args.native_nms and not args.stage2_source:
+        parser.error("--native-nms requires --stage2-source")
+    if args.compare_knn and (len(args.stage2_source or {}) != 1 or args.distances != [2]
+                             or len(args.budgets) != 1):
+        parser.error("--compare-knn requires one Stage 2 source, distance 2 and one budget")
     if (args.baseline or args.regularized) and not (args.baseline and args.regularized and args.spacing_control):
         parser.error("Joint transfer requires --baseline, --regularized and --spacing-control")
     if args.score_threads is not None and args.score_threads < 1:
@@ -111,7 +121,7 @@ def extract(model, loader, budgets, device, tracker, profile):
     return {name: torch.cat(parts) for name, parts in chunks.items()}
 
 
-def evaluate(shards, config, *, per_image=None):
+def evaluate(shards, config, *, per_image=None, score_device=None):
     """Score a single global bank, dropping padded images before any neighbor search."""
     def combine(name):
         return torch.cat([part[name] for part in shards])[:config["images"]]
@@ -133,7 +143,8 @@ def evaluate(shards, config, *, per_image=None):
             key = f"{method}_k{k}"
             features = combine(key)
             results[key] = score_transfer(config["task"], features, labels, config["train_count"],
-                                          per_image=counts[method])
+                                          per_image=counts[method],
+                                          **({"device": score_device} if score_device is not None else {}))
             del features
             if per_image is not None:
                 per_image[key] = {field: values.tolist() for field, values in counts[method].items()}
@@ -154,15 +165,16 @@ def evaluate(shards, config, *, per_image=None):
 def score_budgets(paths, features, config, ctx):
     """Distribute budgets, never the neighbor bank. Only rank zero merges counts."""
     counts = {}
+    device = ctx.device if config.get("native_knn") else None
     if not ctx.enabled:
-        return evaluate([features], config, per_image=counts), counts
+        return evaluate([features], config, per_image=counts, score_device=device), counts
 
     outputs = [path.with_suffix(".json") for path in paths]
     assigned = config["budgets"][ctx.rank::ctx.world_size]
     scores = {}
     if assigned:
         shards = [torch.load(p, weights_only=True, map_location="cpu", mmap=True) for p in paths]
-        scores = evaluate(shards, dict(config, budgets=assigned), per_image=counts)
+        scores = evaluate(shards, dict(config, budgets=assigned), per_image=counts, score_device=device)
         del shards
     outputs[ctx.rank].write_text(json.dumps([scores, counts], allow_nan=False))
     dist.barrier()
@@ -193,6 +205,10 @@ def _shard_directory(output, scratch, ctx):
 
 
 def run_eval(args, ctx):
+    compare = getattr(args, "compare_knn", False)
+    native_nms = getattr(args, "native_nms", False)
+    if compare and ctx.world_size not in (1, 2, 4):
+        raise ValueError("Use one, two or four ranks for the four-bank kNN comparison")
     if ctx.is_main:
         args.output.mkdir(parents=True, exist_ok=False)
     shards = _shard_directory(args.output, getattr(args, "shard_dir", None), ctx)
@@ -222,6 +238,15 @@ def run_eval(args, ctx):
         extra = dict(baseline=args.baseline, regularized=args.regularized)
         config.update({key: path.name for key, path in extra.items()})
     config["score_threads"] = getattr(args, "score_threads", None) or torch.get_num_threads()
+    if native_nms:
+        config["native_nms"] = True
+    if getattr(args, "native_knn", False):
+        config.update(native_knn=True, device=ctx.device.type)
+    if compare:
+        import knn_benchmark
+
+        config.update(compare_knn=True, device=ctx.device.type, order=list(knn_benchmark.ORDER),
+                      query_chunk_size=knn_benchmark.QUERY_CHUNK, bank_chunk_size=knn_benchmark.BANK_CHUNK)
     if getattr(args, "stage2_source", None):
         from stage2_transfer import Stage2Transfer, methods
 
@@ -233,7 +258,8 @@ def run_eval(args, ctx):
             needed = count * 768 * 4 * (10 if args.task == "ade" else 1)
             if shutil.disk_usage(shards).free < needed + 2 * 1024**3:
                 raise RuntimeError(f"Insufficient shard space for {needed / 1024**3:.1f} GiB plus 2 GiB reserve")
-        model = Stage2Transfer(args.checkpoint, args.stage2_source, ctx.device, distances).eval()
+        model = Stage2Transfer(args.checkpoint, args.stage2_source, ctx.device, distances,
+                               native_nms=native_nms).eval()
         for field in ("head", "nms_distance", "foveas"):
             del config[field]
         config.update(methods=keys, stage2=model.provenance, distances=list(distances),
@@ -246,11 +272,13 @@ def run_eval(args, ctx):
             config.update({key + "_sha256": fingerprint(path) for key, path in extra.items()})
         model = TransferFeatures(args.checkpoint, args.head, ctx.device,
                                  spacing_control=args.spacing_control, **extra).eval()
-    with init_wandb_run(name=name, job_type="frozen-transfer", config=config, device=ctx.device,
+    job = "native-knn" if compare else "frozen-transfer"
+    with init_wandb_run(name=name, job_type=job, config=config, device=ctx.device,
                         enabled=ctx.is_main, tags=[args.task, "vit-b", "smoke" if args.limit else "transfer"]) as run:
         tracker = StepPerfTracker(device=ctx.device)
         profile = XProfCapture(ctx.device, name, len(loader),
-                               enabled=None if ctx.is_main and len(loader) > 3 else False, start_step=3)
+                               enabled=None if not compare and ctx.is_main and len(loader) > 3 else False,
+                               start_step=3)
         if ctx.enabled:
             dist.barrier()
         start = time.perf_counter()
@@ -264,7 +292,10 @@ def run_eval(args, ctx):
         scoring_start = time.perf_counter()
         if getattr(args, "score_threads", None):
             torch.set_num_threads(args.score_threads)
-        results, counts = score_budgets(paths, features, config, ctx)
+        if compare:
+            results, counts, profile, tracker = knn_benchmark.compare_banks(paths, features, config, ctx, name)
+        else:
+            results, counts = score_budgets(paths, features, config, ctx)
         if ctx.is_main:
             timing = {"extraction_seconds": scoring_start - start,
                       "scoring_seconds": time.perf_counter() - scoring_start,
@@ -273,6 +304,8 @@ def run_eval(args, ctx):
             count_path.write_text(json.dumps(counts, sort_keys=True, allow_nan=False) + "\n")
             report = {"config": config, "results": results, **timing, "per_image_sha256": fingerprint(count_path),
                       "wandb_url": run.url if is_wandb_active(run) else None}
+            if compare:
+                report["summary"] = knn_benchmark.summary(results)
             output = args.output / "metrics.json"
             output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
             print(f"Saved {output}", flush=True)
@@ -283,6 +316,18 @@ def run_eval(args, ctx):
                     shards.rmdir()
             if is_wandb_active(run):
                 run.log({f"transfer/{key}": value for key, value in timing.items()})
+                run.save(str(output), base_path=str(args.output), policy="now")
+                run.save(str(count_path), base_path=str(args.output), policy="now")
+            if compare:
+                if is_wandb_active(run):
+                    run.log(report["summary"])
+                    log_bar_comparison(
+                        run, chart_key="knn/speedup", table_key="knn/timings",
+                        title=f"{args.task} · CPU scoring time divided by device scoring time",
+                        ylabel="Speedup", labels=list(results), baseline_value=1.0,
+                        values=[row["speedup"] for row in results.values()], out_path=args.output / "speedup.png",
+                    )
+            elif is_wandb_active(run):
                 run.log({f"eval/{key}/{metric}": value for key, row in results.items()
                          for metric, value in row.items()})
                 metric = "ImageNet-HR image" if args.task == "hr" else "ADE20K sampled patch"
@@ -301,8 +346,6 @@ def run_eval(args, ctx):
                             baseline_value=results[f"lookwhere_k{k}"][field],
                             out_path=args.output / f"{prefix}_k{k}.png",
                         )
-                run.save(str(output), base_path=str(args.output), policy="now")
-                run.save(str(count_path), base_path=str(args.output), policy="now")
             profile.log_to_wandb(run, perf_tracker=tracker, title=name)
     finish_distributed_run(ctx)
 

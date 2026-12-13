@@ -1284,6 +1284,55 @@ subset and the per-image replay differences against the original progressive
 run. For branch speed use the third epoch's training seconds and draw count.
 The first two rows of history came from the parent checkpoint.
 
+### Benchmark native NMS, kNN and BF16 transport
+
+Use a single four-chip host with the TPU environment and existing Stage 2 checkpoints. Set `PROGRESSIVE` and `FIXED` to the corresponding seed-42 training directories, `REFERENCE` to the matching epoch-two replay's `metrics.json` and `OUT` to a new results root. Keep shard scratch on a filesystem shared by all four local workers.
+
+```bash
+export SOFTWHERE_BACKEND=tpu SOFTWHERE_XPROF=1 SOFTWHERE_XPROF_STEPS=5
+./tpu/run_tpu_dist.sh tpu/verify_native.py
+
+for role in a1 b1 c1 d1 d2 c2 b2 a2; do
+  opts=()
+  case "$role" in
+    a*) mode=fp32 ;;
+    b*) mode=uint8 ;;
+    c*) mode=bf16 ;;
+    d*) mode=fp32; opts+=(--native-nms) ;;
+  esac
+  ./tpu/run_tpu_dist.sh lookwhere/stage2_transport.py \
+    --source "$PROGRESSIVE" --reference "$REFERENCE" --transport "$mode" \
+    --repeat "${role:1}" --output "${OUT:?}/$role" "${opts[@]}" || exit 1
+done
+for task in hr ade; do
+  ./tpu/run_tpu_dist.sh lookwhere/transfer_eval.py --task "$task" \
+    --stage2-source "f42=$FIXED" --distances 2 --budgets 72 --native-nms \
+    --compare-knn --score-threads 8 --seed 42 --batch-size 16 --workers 4 \
+    --shard-dir "$OUT/$task-shards" --output "$OUT/$task" || exit 1
+done
+for role in traincpu trainnative; do
+  opts=()
+  if [[ "$role" = trainnative ]]; then opts+=(--native-nms); fi
+  ./tpu/run_tpu_dist.sh lookwhere/stage2_train.py --arm progressive \
+    --resume "$PROGRESSIVE/resume.pt" --final-grid 37 --seed 42 --epochs 3 \
+    --lr 3e-5 --batch-size 16 --workers 4 --output "$OUT/$role" "${opts[@]}" || exit 1
+done
+uv run --no-sync python - "$OUT" <<'PY'
+import json, sys
+from pathlib import Path
+from lookwhere.native_stats import ORDER, summarize_replays
+
+root = Path(sys.argv[1])
+rows = {r: json.loads((root / r / 'metrics.json').read_bytes()) for r in ORDER}
+print(json.dumps(summarize_replays(rows), indent=2))
+PY
+```
+
+- `--native-nms` keeps the greedy patch selection on the model device. Equal scores favor the lowest flat ID. It works for Stage 2 replay, transfer with `--stage2-source` and training, including a resumed final epoch. Omit the flag for the original CPU selection. Model weights and checkpoint keys are unchanged.
+- `--transport bf16` rounds normalized input pixels on the host and widens on arrival. This halves transfer bytes and can change patch IDs. Compare `evidence` against a fresh FP32 run even if aggregate accuracy matches. The uint8 and FP32 paths still require agreement with the original replay.
+- `--compare-knn` assigns each complete policy bank to a chip. It warms both implementations, times two passes each in reverse order and records changed labels, score hashes, per-image counts and paired intervals. Scoring includes validation, device copies and final host metrics. Extraction and the separate rank-zero XProf search pass are outside those timings. Replace it with `--native-knn` to use device search alone, or omit both for CPU scoring.
+- Native kNN uses FP32 features, cosine similarity tiles of at most 512 × 16,384, and uniform votes. Class ties favor the lowest ID. Tied neighbors at the cutoff and numerical differences can change predictions. ADE20K scores are for sampled patches. Keep the CPU reference for parity checks.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:

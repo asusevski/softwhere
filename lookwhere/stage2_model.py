@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 from device_utils import load_state_dict_cpu
 from modeling import LookWhereDownstream, TokenLearnerSelectorHead
-from patch_selection import select_per_map_nms_batched
+from patch_selection import select_per_map_nms_batched, select_per_map_nms_native
 from softwhere_experiment_utils import DEFAULT_HIGH_RES, PATCH_SIZE
 
 
@@ -50,7 +50,8 @@ class Stage2Model(nn.Module):
     """Train the selector head, extractor and classifier on shared frozen tokens."""
 
     def __init__(self, checkpoint: Path, head: Path | None, device: torch.device, num_classes: int,
-                 k: int = 72, *, foveas: int = 4, fresh_head: bool = False, seed: int = 42):
+                 k: int = 72, *, foveas: int = 4, fresh_head: bool = False, seed: int = 42,
+                 native_nms: bool = False):
         super().__init__()
         if type(k) is not int or not 1 <= k <= _GRID**2:
             raise ValueError("k must be a positive patch count within the grid")
@@ -63,6 +64,7 @@ class Stage2Model(nn.Module):
         self.k = k
         self.foveas = foveas
         self.fresh_head = fresh_head
+        self.native_nms = native_nms
         model = LookWhereDownstream(str(checkpoint), DEFAULT_HIGH_RES, num_classes, k, True, device)
         self.selector = model.selector.requires_grad_(False).eval()
         self.extractor = model.extractor
@@ -115,12 +117,22 @@ class Stage2Model(nn.Module):
                 reduction="batchmean",
             )
             # Only the discrete selection detaches. Keep the gate on device.
-            cpu_maps = maps.detach().cpu()
-            if not torch.isfinite(cpu_maps).all():
-                raise ValueError("Nonfinite Stage 2 selection scores")
-            ids = select_per_map_nms_batched(cpu_maps, self.k, _GRID, min_dist=2).to(images.device)
+            if self.native_nms:
+                valid = torch.isfinite(maps).all() & torch.isfinite(teacher["selector_map"]).all()
+                ids = select_per_map_nms_native(maps.detach(), self.k, _GRID, min_dist=2)
+                # The trainer always checks KL, including with zero KL weight.
+                map_kl = map_kl.masked_fill(~valid, torch.nan)
+            else:
+                cpu_maps = maps.detach().cpu()
+                if not torch.isfinite(cpu_maps).all():
+                    raise ValueError("Nonfinite Stage 2 selection scores")
+                ids = select_per_map_nms_batched(cpu_maps, self.k, _GRID, min_dist=2).to(images.device)
             gate = _keep_gate(scores, ids)
         cls = self.extractor(
             images, teacher["prefix_tokens"], ids, return_only_cls=True, keep_gate=gate,
         )
-        return self.classifier(cls).float(), map_kl
+        logits = self.classifier(cls).float()
+        if self.native_nms and not self.training:
+            # Validation checks logits instead of the training KL.
+            logits = logits.masked_fill(~valid, torch.nan)
+        return logits, map_kl

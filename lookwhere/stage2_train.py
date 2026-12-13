@@ -42,6 +42,8 @@ def parse_args(argv=None):
     init.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
     init.add_argument("--fresh-head", action="store_true", help="Seed a new v10 conv head, including at S=4")
     parser.add_argument("--foveas", type=int, choices=(2, 4, 8), default=4)
+    parser.add_argument("--native-nms", action="store_true",
+                        help="Select patches on the score device during training and evaluation")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=16, help="Per replica")
     parser.add_argument("--workers", type=int, default=4)
@@ -113,6 +115,10 @@ def _check_branch(state, config, model, optimizer, scaler, ctx):
     if not isinstance(state, dict) or set(state) != required:
         raise ValueError("Expected a complete Stage 2 resume checkpoint")
     source = {k: v for k, v in config.items() if k not in ("final_grid", "resume_sha256")}
+    # Only a last-epoch branch may switch an original CPU-NMS checkpoint
+    # to native selection. Keep the new execution policy in the run config.
+    if source.get("native_nms") is True and "native_nms" not in state["config"]:
+        del source["native_nms"]
     # JSON also distinguishes False from 0 and 1.0 from 1 in these scalar configs.
     if (type(config["final_grid"]) is not int or config["final_grid"] not in (18, 37)
             or source["arm"] != "progressive" or source["epochs"] != 3
@@ -359,12 +365,17 @@ def train_stage2(args, ctx):
     if args.final_grid is not None:
         config.update(final_grid=args.final_grid, resume_sha256=fingerprint(args.resume))
         name += f"-g{args.final_grid}r{args.seed}"
+    if args.native_nms:
+        config["native_nms"] = True
+        name += "-native-nms"
     with init_wandb_run(name=name, job_type="stage2", device=ctx.device, config=config,
                         tags=["imagenette", "curriculum", args.arm], enabled=ctx.is_main) as run:
         if args.fresh_head:
             seed_all(args.seed, ctx.device)  # Match training RNG across widths and ranks.
         else:
             model = Stage2Model(args.checkpoint, args.head, ctx.device, len(info["classes"]), k=config["k"])
+        if args.native_nms:
+            model.native_nms = True
         fit(args, ctx, model, train, val, config, run, name)
 
 

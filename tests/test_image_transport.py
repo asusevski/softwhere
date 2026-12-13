@@ -1,4 +1,4 @@
-"""Exact CPU reference parity for both image transport modes."""
+"""Exact CPU reference parity for image transport, after any declared rounding."""
 
 import pickle
 
@@ -62,7 +62,7 @@ def test_fp32_has_no_conversion_or_extra_copy_on_cpu():
     assert transport.normalize(transport.copy(reference)) is reference
 
 
-@pytest.mark.parametrize("mode", ["fp32", "uint8"])
+@pytest.mark.parametrize("mode", ["fp32", "uint8", "bf16"])
 def test_verify_full_rgb_sample_and_fail_closed(mode, monkeypatch):
     transport = ImageTransport(mode, "cpu")
     normalize = transport.normalize
@@ -87,10 +87,10 @@ def test_verify_full_rgb_sample_and_fail_closed(mode, monkeypatch):
         transport.verify()
 
 
-@pytest.mark.parametrize("mode", ["fp32", "uint8"])
+@pytest.mark.parametrize("mode", ["fp32", "uint8", "bf16"])
 def test_reject_wrong_dtype_shape_stride_and_device(mode):
     transport = ImageTransport(mode, "cpu")
-    dtype = torch.float32 if mode == "fp32" else torch.uint8
+    dtype = transport.dtype
     x = torch.zeros((2, 3, 4, 5), dtype=dtype)
     for op in (transport.copy, transport.normalize):
         with pytest.raises(TypeError):
@@ -107,7 +107,7 @@ def test_reject_wrong_dtype_shape_stride_and_device(mode):
 
 def test_reject_bad_mode_and_non_rgb_inputs():
     with pytest.raises(ValueError, match="mode"):
-        ImageTransport("bf16", "cpu")
+        ImageTransport("fp16", "cpu")
     for mode in ("L", "RGBA", "YCbCr"):
         with pytest.raises(ValueError, match="RGB"):
             byte_transform()(Image.new(mode, (16, 16)))

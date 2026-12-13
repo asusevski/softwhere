@@ -1,4 +1,4 @@
-"""Exact FP32 or RGB-byte input transport for the Stage 2 replay."""
+"""FP32, normalized BF16 or RGB-byte input transport for the Stage 2 replay."""
 
 import torch
 from PIL import Image
@@ -21,14 +21,20 @@ def byte_transform():
     return transforms.Compose([*image_transform().transforms[:-2], _rgb_bytes])
 
 
+def bf16_transform():
+    """Round only after the reference FP32 normalization, in the loader worker."""
+    return transforms.Compose([*image_transform().transforms, transforms.ConvertImageDtype(torch.bfloat16)])
+
+
 class ImageTransport:
     """Copy contiguous NCHW crops and normalize on the requested device."""
 
     def __init__(self, mode, device):
-        if mode not in ("fp32", "uint8"):
-            raise ValueError("Image transport mode must be fp32 or uint8")
+        types = {"fp32": torch.float32, "uint8": torch.uint8, "bf16": torch.bfloat16}
+        if mode not in types:
+            raise ValueError("Image transport mode must be fp32, uint8 or bf16")
         self.mode = mode
-        self.dtype = torch.uint8 if mode == "uint8" else torch.float32
+        self.dtype = types[mode]
         self.device = torch.device(device)
         if mode == "uint8":
             # A 16x16 ramp passes through the exact reference operations once
@@ -58,15 +64,17 @@ class ImageTransport:
         return images.to(self.device)
 
     def normalize(self, images):
-        """Index the channel-major table with a single temporary of int32 indices."""
+        """Recover FP32 selector input, widening normalized BF16 on the target."""
         self._check(images, self.device)
         if self.mode == "fp32":
             return images
+        if self.mode == "bf16":
+            return images.float()
         indices = images.to(torch.int32).add_(self._offsets)
         return torch.index_select(self._table, 0, indices.flatten()).view_as(images)
 
     def verify(self):
-        """Fail before timing if the target round trip changes any FP32 bits."""
+        """Check exact FP32 bits after the declared host rounding, if any."""
         # RGB interleaving advances each channel by three, coprime to 256.
         size = DEFAULT_HIGH_RES
         length = size * size * 3
@@ -74,6 +82,9 @@ class ImageTransport:
         image = Image.frombytes("RGB", (size, size), pixels)
         expected = image_transform()(image).unsqueeze(0)
         payload = byte_transform()(image).unsqueeze(0) if self.mode == "uint8" else expected
+        if self.mode == "bf16":
+            payload = bf16_transform()(image).unsqueeze(0)
+            expected = expected.bfloat16().float()
         copied = self.copy(payload)
         result = self.normalize(copied)
         if (result.device != copied.device or result.dtype != torch.float32

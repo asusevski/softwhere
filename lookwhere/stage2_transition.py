@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import nullcontext
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -93,13 +94,41 @@ def pad_images(images, size):
     return torch.cat((images, pad))
 
 
+def _row_evidence(pending, ctx, n, classify):
+    """Gather real rows after timing. A single rank contributes each image.
+
+    IDs are small exact integers. Row hashes use little-endian int64 in
+    selection order. Imagenette KL already lives in the main measurement.
+    """
+    keys = ("ids18", "ids37", "nms")
+    extra = ("pred18", "pred37") if classify else ("kl18", "kl37")
+    k = pending[0][1]["ids18"].shape[1]
+    local = torch.zeros((n, 3 * k + 2), dtype=torch.float32)
+    for rows, batch in pending:
+        ids = [batch[key] for key in keys]
+        values = torch.cat([*ids, *(batch[key][:, None] for key in extra)], dim=1)
+        local[rows] = values[:len(rows)].float()
+    gathered = all_reduce_sum(local.to(ctx.device)).cpu()
+    if not ctx.is_main:
+        return {}
+    result = {}
+    for key, column in zip(keys, gathered[:, :3 * k].split(k, dim=1), strict=True):
+        ordered = column.numpy().astype("<i8")
+        result[key + "_sha256"] = [hashlib.sha256(row.tobytes()).hexdigest() for row in ordered]
+    for key, column in zip(extra, gathered[:, -2:].T, strict=True):
+        result[key] = (column.long() if classify else column).tolist()
+    return result
+
+
 @torch.no_grad()
-def measure(model, loader, ctx, *, classify, profile=None, tracker=None, transport=None, digest=None):
+def measure(model, loader, ctx, *, classify, profile=None, tracker=None, transport=None, digest=None,
+            evidence=None):
     """Return one row per true image in split order, with paired measurements."""
     n = len(loader.dataset)
     size = loader.batch_size
     stride = size * ctx.world_size
     local = None
+    pending = []
     scope = profile.record_scope if profile else lambda name: nullcontext()
     synchronize(ctx.device)
     started = time.perf_counter()
@@ -125,6 +154,8 @@ def measure(model, loader, ctx, *, classify, profile=None, tracker=None, transpo
             with scope("transition_paired_forward"):
                 batch = paired_forward(model, images, classify=classify)
             with scope("transition_rows"):
+                if evidence is not None:
+                    pending.append((rows, batch))
                 if digest is not None:
                     # Only real rows participate. Hash ordered IDs, KL and predictions
                     # before reducing to hit counts, which can hide selection changes.
@@ -149,6 +180,8 @@ def measure(model, loader, ctx, *, classify, profile=None, tracker=None, transpo
     seconds = time.perf_counter() - started
     if not (gathered[:, 0] == 1).all():
         raise ValueError("Incomplete or duplicated validation split")
+    if evidence is not None:
+        evidence.update(_row_evidence(pending, ctx, n, classify))
     return {key: (col if key in ("kl18", "kl37") else col.long()).tolist()
             for key, col in zip(keys, gathered[:, 1:].T, strict=True)}, seconds
 
