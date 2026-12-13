@@ -21,7 +21,8 @@ jobs:
     env:
       SOFTWHERE_BACKEND: cpu
       WANDB_MODE: disabled
-      OMP_NUM_THREADS: "2"
+      # Exact CPU checkpoint replay requires deterministic reduction order.
+      OMP_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
       MPLBACKEND: Agg
     steps:
