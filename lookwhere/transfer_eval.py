@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict
 import hashlib
+from itertools import islice
 import json
 import math
 from pathlib import Path
@@ -14,7 +15,7 @@ import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader
 
-from device_utils import amp_autocast, cleanup_distributed, init_distributed, seed_all
+from device_utils import amp_autocast, cleanup_distributed, init_distributed, seed_all, synchronize
 from softwhere_experiment_utils import default_ade_root
 from transfer_data import IMAGENET_REVISION, TransferDataset
 from transfer_features import TransferFeatures
@@ -59,6 +60,8 @@ def parse_args(argv=None):
                         help="Rank cosine ties by ascending original bank ID on both CPU and device")
     parser.add_argument("--query-chunk-size", type=int)
     parser.add_argument("--bank-chunk-size", type=int)
+    parser.add_argument("--sparsity-study", action="store_true",
+                        help="Time one budget across four frozen heads and three controls on full splits")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, help="Smoke test only, images per split")
     args = parser.parse_args(argv)
@@ -80,6 +83,12 @@ def parse_args(argv=None):
         parser.error("--distances requires --stage2-source")
     if args.compile and not args.native_nms:
         parser.error("--compile requires --native-nms")
+    if args.sparsity_study and (
+            set(args.stage2_source or {}) != {"f42", "b42", "b43", "f43"}
+            or args.distances != [2] or len(args.budgets) != 1 or args.limit is not None
+            or not (args.compile and args.native_knn and args.deterministic_knn)):
+        parser.error("--sparsity-study requires f42,b42,b43,f43 at d2, one full budget, "
+                     "--native-nms --compile --native-knn --deterministic-knn")
     if any(v is not None and v <= 0 for v in (args.query_chunk_size, args.bank_chunk_size)):
         parser.error("kNN tile sizes must be positive")
     if (args.query_chunk_size or args.bank_chunk_size) and not args.deterministic_knn:
@@ -116,10 +125,11 @@ def fingerprint(path):
 
 
 @torch.no_grad()
-def extract(model, loader, budgets, device, tracker, profile):
+def extract(model, loader, budgets, device, tracker, profile, *, steps=None):
     chunks = defaultdict(list)
+    total = len(loader) if steps is None else steps
     with profile:
-        for step, (images, labels, positions) in enumerate(loader):
+        for step, (images, labels, positions) in enumerate(islice(loader, total)):
             tracker.start_step()
             with profile.step_context(step, label="paired_features"):
                 with amp_autocast(device):
@@ -130,8 +140,20 @@ def extract(model, loader, budgets, device, tracker, profile):
                 chunks["labels"].append(labels)
             tracker.end_step(step, len(images))
             if step % 25 == 0:
-                print(f"Paired extraction {step+1}/{len(loader)}", flush=True)
+                print(f"Paired extraction {step+1}/{total}", flush=True)
     return {name: torch.cat(parts) for name, parts in chunks.items()}
+
+
+def _study_replay(model, loader, budgets, ctx, name, *, profile):
+    """Use short independent iterators so a timed pass still covers every row."""
+    steps = 8 if profile else 3
+    capture = XProfCapture(ctx.device, name, steps, start_step=3, active_steps=5,
+                           enabled=None if profile and ctx.is_main else False)
+    tracker = StepPerfTracker(device=ctx.device)
+    started = time.perf_counter()
+    extract(model, loader, budgets, ctx.device, tracker, capture, steps=steps)
+    synchronize(ctx.device)
+    return capture, time.perf_counter() - started, tracker.step_ms[0] / 1000
 
 
 def evaluate(shards, config, *, per_image=None, score_device=None):
@@ -222,6 +244,7 @@ def _shard_directory(output, scratch, ctx):
 
 def run_eval(args, ctx):
     compare = getattr(args, "compare_knn", False)
+    study = getattr(args, "sparsity_study", False)
     native_nms = getattr(args, "native_nms", False)
     compile_nms = getattr(args, "compile", False)
     if compare and ctx.world_size not in (1, 2, 4):
@@ -233,6 +256,9 @@ def run_eval(args, ctx):
         dist.barrier()
     seed_all(args.seed, ctx.device)
     data = TransferDataset(args.task, args.ade_root, seed=args.seed, limit=args.limit)
+    if study:
+        from sparsity_scores import merge_spatial, score_policies, slowest, validate_sources, validate_split
+        validate_split(args.task, len(data), data.train_count)
     sampler = shard_indices(len(data), args.batch_size, ctx.rank, ctx.world_size)
     loader = DataLoader(data, batch_size=args.batch_size, sampler=sampler, num_workers=args.workers,
                         pin_memory=ctx.device.type == "cuda")
@@ -300,16 +326,31 @@ def run_eval(args, ctx):
         model = TransferFeatures(args.checkpoint, args.head, ctx.device,
                                  spacing_control=args.spacing_control, **extra).eval()
     job = "native-knn" if compare else "frozen-transfer"
+    if study:
+        validate_sources(config["stage2"])
+        if len(loader) < 8:
+            raise ValueError("Sparsity profiling requires eight full batches per rank")
+        config.update(sparsity_study=True, bootstrap_draws=20_000, bootstrap_unit="image",
+                      bootstrap_analysis="offline", profile_after_scoring=True)
     with init_wandb_run(name=name, job_type=job, config=config, device=ctx.device,
                         enabled=ctx.is_main, tags=[args.task, "vit-b", "smoke" if args.limit else "transfer"]) as run:
         tracker = StepPerfTracker(device=ctx.device)
         profile = XProfCapture(ctx.device, name, len(loader),
-                               enabled=None if not compare and ctx.is_main and len(loader) > 3 else False,
+                               enabled=None if not compare and not study and ctx.is_main and len(loader) > 3 else False,
                                start_step=3)
+        extra_timing = {}
+        if study:
+            _, warm, cold = _study_replay(model, loader, tuple(args.budgets), ctx, name, profile=False)
         if ctx.enabled:
             dist.barrier()
+        if study:
+            synchronize(ctx.device)
         start = time.perf_counter()
         features = extract(model, loader, tuple(args.budgets), ctx.device, tracker, profile)
+        if study:
+            synchronize(ctx.device)
+            extra_timing = slowest(ctx, extraction_seconds=time.perf_counter() - start,
+                                   warmup_seconds=warm, first_batch_seconds=cold)
         # Keep large validation banks off HBM. On a single host each rank writes once.
         paths = [shards / f"rank-{rank}.pt" for rank in range(ctx.world_size)]
         if ctx.enabled:
@@ -321,12 +362,25 @@ def run_eval(args, ctx):
             torch.set_num_threads(args.score_threads)
         if compare:
             results, counts, profile, tracker = knn_benchmark.compare_banks(paths, features, config, ctx, name)
+        elif study:
+            results, counts, elapsed = score_policies(paths, features, config, ctx)
+            extra_timing.update(elapsed)
+            profile, _, _ = _study_replay(model, loader, tuple(args.budgets), ctx, name, profile=True)
+            if args.task == "ade":
+                from sparsity_spatial import evaluate_spatial
+                if ctx.enabled:
+                    dist.barrier()
+                started = time.perf_counter()
+                spatial = evaluate_spatial(model, ctx, args.ade_root, args.batch_size, args.workers, args.budgets[0])
+                extra_timing.update(slowest(ctx, spatial_seconds=time.perf_counter() - started))
+                if ctx.is_main:
+                    merge_spatial(results, counts, spatial)
         else:
             results, counts = score_budgets(paths, features, config, ctx)
         if ctx.is_main:
             timing = {"extraction_seconds": scoring_start - start,
-                      "scoring_seconds": time.perf_counter() - scoring_start,
-                      "images_per_second": len(data) / (scoring_start - start)}
+                      "scoring_seconds": time.perf_counter() - scoring_start, **extra_timing}
+            timing["images_per_second"] = len(data) / timing["extraction_seconds"]
             count_path = args.output / "per_image.json"
             count_path.write_text(json.dumps(counts, sort_keys=True, allow_nan=False) + "\n")
             report = {"config": config, "results": results, **timing, "per_image_sha256": fingerprint(count_path),

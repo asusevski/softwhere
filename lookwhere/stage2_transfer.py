@@ -133,15 +133,11 @@ class Stage2Transfer(nn.Module):
             self.provenance[label] = info
         self.requires_grad_(False).eval()
 
-    def forward(self, images, positions, budgets):
-        """Return CPU FP32 CLS or sampled ADE features. Caller controls extractor autocast."""
+    def _selection_batches(self, images, budgets):
+        """Share one selector pass and yield exactly the ordered IDs consumed by extraction."""
         batch = len(images)
-        if (not batch or positions.device.type != "cpu" or positions.dtype != torch.long
-                or positions.shape not in ((batch, 0), (batch, 10))
-                or ((positions < -1) | (positions >= _GRID**2)).any()):
-            raise ValueError("Expected CPU long positions [B, 0] or [B, 10] with valid patch IDs")
-        if not budgets or len(set(budgets)) != len(budgets):
-            raise ValueError("Expected distinct transfer budgets")
+        if not batch or not budgets or len(set(budgets)) != len(budgets):
+            raise ValueError("Expected a nonempty batch and distinct transfer budgets")
         grids = {k: grid_ids(k) for k in budgets}
         with torch.autocast(images.device.type, enabled=False):
             selected = self.model.selector(images.float(), fp32_resize=True)
@@ -167,8 +163,6 @@ class Stage2Transfer(nn.Module):
                 teacher, *students = host.split(widths, dim=1)
                 order = teacher[:, 0].argsort(dim=-1, descending=True, stable=True)
 
-        queries = positions.clamp_min(0)
-        result = {}
         for k, grid in grids.items():
             policies = {
                 "lookwhere": (select(teacher, k, _GRID, min_dist=1) if self.native_nms
@@ -181,6 +175,37 @@ class Stage2Transfer(nn.Module):
             for label, scores in zip(self.labels, students, strict=True):
                 for d in self.distances:
                     policies[f"{label}_d{d}"] = select(scores, k, _GRID, min_dist=d)
+            yield k, prefix, policies, students
+        # Both callers exhaust this iterator. Defer the native check until the
+        # CPU already has the features or the diagnostic rows.
+        if self.native_nms and not finite.cpu():
+            raise ValueError("Nonfinite transfer selection scores")
+
+    @torch.no_grad()
+    def spatial_selections(self, images, k):
+        """Return CPU patch IDs by policy and pre-NMS scores by source, without extraction."""
+        for _, _, policies, students in self._selection_batches(images, (k,)):
+            if self.native_nms:
+                # One host copy per dtype. The deterministic grid is already on CPU.
+                names = [name for name in policies if name != "grid"]
+                with torch.autocast(images.device.type, enabled=False):
+                    ids = torch.cat([policies[name] for name in names], dim=1).cpu()
+                    scores = torch.cat(students, dim=1).cpu()
+                policies.update(zip(names, ids.split(k, dim=1), strict=True))
+                students = scores.split([head.num_tokens for head in self.heads], dim=1)
+            maps = dict(zip(self.labels, students, strict=True))
+        return policies, maps
+
+    def forward(self, images, positions, budgets):
+        """Return CPU FP32 CLS or sampled ADE features. Caller controls extractor autocast."""
+        batch = len(images)
+        if (not batch or positions.device.type != "cpu" or positions.dtype != torch.long
+                or positions.shape not in ((batch, 0), (batch, 10))
+                or ((positions < -1) | (positions >= _GRID**2)).any()):
+            raise ValueError("Expected CPU long positions [B, 0] or [B, 10] with valid patch IDs")
+        queries = positions.clamp_min(0)
+        result = {}
+        for k, prefix, policies, _ in self._selection_batches(images, budgets):
             for name in self.methods:
                 ids = policies[name]
                 indices = ids.to(images.device)
@@ -192,7 +217,4 @@ class Stage2Transfer(nn.Module):
                     cls = self.model.extractor(images, prefix, indices, return_only_cls=True)
                     values = cls.float().cpu()
                 result[f"{name}_k{k}"] = values
-        # Delay the scalar check until features have already returned to the host.
-        if self.native_nms and not finite.cpu():
-            raise ValueError("Nonfinite transfer selection scores")
         return result

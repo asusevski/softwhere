@@ -38,19 +38,23 @@ def check_search(task, x, labels, split, device, *, deterministic=False):
             torch.testing.assert_close(observed["labels"], reference["labels"], rtol=0, atol=0)
 
 
-def check_kernels(ctx, *, compile_nms=False, deterministic=False):
+def check_kernels(ctx, *, compile_nms=False, deterministic=False, sparsity_study=False):
     rng = torch.Generator().manual_seed(42 + ctx.rank)
     select = CompiledNMS() if compile_nms else select_per_map_nms_native
-    # Exercise both transfer controls as well as the paired replay and training shapes.
+    # At d=2 even 127 picks block at most 1143 of 1369 sites. Use a small
+    # grid to exercise tied fallback, then the actual transfer signatures.
     cases = [(4, 16, 4, 2)]
-    if compile_nms:
-        cases.extend([(37, 72, 1, 1), (37, 72, 1, 2)])
-    cases.append((37, 72, 4, 2))
+    budgets = (16, 72, 128) if sparsity_study else (72,)
+    for k in budgets:
+        if compile_nms or sparsity_study:
+            cases.extend([(37, k, 1, 1), (37, k, 1, 2)])
+        # All four learned heads share the student shape. Grid bypasses NMS.
+        cases.append((37, k, 4, 2))
     for grid, k, width, distance in cases:
         # Include a flat map and repeated scores. The small grid forces fallback.
         maps = torch.randint(16, (16, width, grid * grid), generator=rng).float()
         maps[0].zero_()
-        if compile_nms:
+        if compile_nms or sparsity_study:
             # A one-ULP FP32 advantage must beat the lower flat ID even on TPU.
             maps[1].fill_(1.0)
             maps[1, 0, -1] += torch.finfo(maps.dtype).eps
@@ -106,11 +110,14 @@ if __name__ == "__main__":
     parser.add_argument("--native-nms", action="store_true", help="Explicitly select the default native NMS")
     parser.add_argument("--compile", action="store_true", help="Also verify compiled --native-nms")
     parser.add_argument("--deterministic-knn", action="store_true", help="Verify both tiled search shapes")
+    parser.add_argument("--sparsity-study", action="store_true",
+                        help="Check teacher d1/d2 and four-map student d2 NMS at k=16, 72 and 128")
     args = parser.parse_args()
     if args.compile and not args.native_nms:
         parser.error("--compile requires --native-nms")
     context = init_distributed()
     try:
-        check_kernels(context, compile_nms=args.compile, deterministic=args.deterministic_knn)
+        check_kernels(context, compile_nms=args.compile, deterministic=args.deterministic_knn,
+                      sparsity_study=args.sparsity_study)
     finally:
         cleanup_distributed()

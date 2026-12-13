@@ -1,0 +1,139 @@
+"""Untimed ADE20K validation diagnostics for the paired Stage 2 sparsity sweep."""
+
+import torch
+
+from device_utils import all_reduce_sum, amp_autocast
+import stage2_recall as recall
+from transfer_features import _GRID
+
+
+_HEADS = {f"{label}_d2": label for label in ("f42", "b42", "b43", "f43")}
+_POLICIES = ("lookwhere", "lookwhere_nms", "grid", *_HEADS)
+_COUNTS = ("hits", "totals", "teacher_overlap", "grid_overlap", "spacing_violations")
+_MAPS = ("pairwise_jaccard", "peak_collision", "normalized_entropy")
+
+
+def _batch_rows(ids, maps, components, batch_size, k):
+    # stage2_spacing imports the transfer CLI. Import its CPU helper only at runtime.
+    from stage2_spacing import fallback_counts
+
+    if set(ids) != set(_POLICIES) or set(maps) != set(_HEADS.values()):
+        raise ValueError("Expected all seven spatial policies and four learned heads")
+    for picks in ids.values():
+        if (picks.device.type != "cpu" or picks.dtype != torch.long or picks.shape != (batch_size, k)
+                or ((picks < 0) | (picks >= _GRID**2)).any()
+                or (picks.sort(1).values.diff(dim=1) == 0).any()):
+            raise ValueError("Expected a full budget of unique valid patch IDs")
+
+    n = len(components)
+    totals = torch.tensor([len(regions) for regions in components], dtype=torch.long)
+
+    def mask(name):
+        return torch.zeros((n, _GRID**2), dtype=torch.bool).scatter_(1, ids[name][:n], True)
+
+    teacher, grid = mask("lookwhere_nms"), mask("grid")
+    for name in _POLICIES:
+        picks = ids[name][:n]
+        hits = []
+        for row, regions in zip(picks.tolist(), components, strict=True):
+            chosen = set(row)
+            hits.append(sum(not region.isdisjoint(chosen) for region in regions))
+        violations = fallback_counts(picks, 2)
+        # Each pick removes at most 9 cells. Even 128 picks cannot exhaust 37².
+        if (name == "lookwhere_nms" or name in _HEADS) and violations.any():
+            raise ValueError(f"Unexpected distance-2 spacing violation in {name}")
+        values = torch.stack((torch.tensor(hits), totals, teacher.gather(1, picks).sum(1),
+                              grid.gather(1, picks).sum(1), violations), dim=1).float()
+        if name in _HEADS:
+            scores = maps[_HEADS[name]]
+            if (scores.ndim != 3 or scores.shape[0] != batch_size or scores.shape[2] != _GRID**2
+                    or scores.shape[1] < 2 or scores.dtype != torch.float32 or scores.device.type != "cpu"
+                    or not torch.isfinite(scores).all()):
+                raise ValueError("Expected finite FP32 learned maps for each spatial policy")
+            values = torch.cat((values, recall._map_diagnostics(scores[:n], k)), dim=1)
+        yield name, values
+
+
+def _summarize(table, k):
+    rows = table[:, :len(_COUNTS)].long().T
+    hits, totals, teacher, grid, violations = rows
+    crowded = totals >= 6
+    covered, total = hits.sum().item(), totals.sum().item()
+    dense_hits, dense_total = hits[crowded].sum().item(), totals[crowded].sum().item()
+    sites = len(table) * k
+    scores = dict(
+        spatial_images=len(table), spatial_eligible_images=(totals > 0).sum().item(),
+        spatial_hits=covered, spatial_components=total,
+        spatial_recall_pct=100 * covered / total if total else 0.0,
+        spatial_crowded_images=crowded.sum().item(), spatial_crowded_hits=dense_hits,
+        spatial_crowded_components=dense_total,
+        spatial_crowded_recall_pct=100 * dense_hits / dense_total if dense_total else 0.0,
+        spatial_teacher_overlap_pct=100 * teacher.sum().item() / sites,
+        spatial_grid_overlap_pct=100 * grid.sum().item() / sites,
+        spatial_spacing_violation_pct=100 * violations.sum().item() / sites,
+    )
+    counts = {f"spatial_{key}": column.tolist() for key, column in zip(_COUNTS, rows, strict=True)}
+    if table.size(1) > len(_COUNTS):
+        diagnostics = table[:, len(_COUNTS):].double()
+        jaccard, collision, entropy = diagnostics.mean(0).tolist()
+        scores.update(spatial_mean_pairwise_jaccard=jaccard, spatial_peak_collision_fraction=collision,
+                      spatial_mean_normalized_entropy=entropy)
+        for key, column in zip(_MAPS, diagnostics.T, strict=True):
+            counts[f"spatial_{key}"] = column.long().tolist() if key == "peak_collision" else column.tolist()
+    return scores, counts
+
+
+@torch.no_grad()
+def evaluate_spatial(model, ctx, root, batch_size, workers, k):
+    """Run the full, padded ADE validation pass on every rank without extraction.
+
+    Return (scores, counts) keyed by policy_kK on rank zero and None elsewhere.
+    Pool component hits over eligible images (at least three regions) and the
+    crowded subset (at least six). Empty denominators have zero recall.
+    Overlap is intersection size divided by k, relative to distance-2 LookWhere
+    and grid. A violation is a pick within Chebyshev distance < 2 of any earlier
+    pick. These statistics and pre-NMS map diagnostics use every real image.
+    """
+    if (model.training or type(k) is not int or k not in (16, 72, 128)
+            or type(batch_size) is not int or batch_size < 1 or type(workers) is not int or workers < 0):
+        raise ValueError("Expected an eval model, positive batch size, nonnegative workers and k=16, 72 or 128")
+    if len(model.methods) != len(_POLICIES) or set(model.methods) != set(_POLICIES):
+        raise ValueError("Expected the seven distance-2 sparsity sweep policies")
+    loader = recall.validation_loader(ctx, root, batch_size, workers)
+    n = len(loader.dataset)
+    if n != recall._VAL_IMAGES or not n:
+        raise ValueError("Expected the full ADE validation split")
+
+    owners = torch.zeros(n, 1, dtype=torch.float32)
+    tables = {name: torch.zeros(n, len(_COUNTS) + (len(_MAPS) if name in _HEADS else 0),
+                                dtype=torch.float32) for name in _POLICIES}
+    for step, (images, indices, components) in enumerate(loader):
+        start = step * batch_size * ctx.world_size + ctx.rank
+        expected = start + torch.arange(batch_size) * ctx.world_size
+        if (len(images) != batch_size or len(components) != batch_size
+                or not torch.equal(torch.as_tensor(indices), expected)):
+            raise ValueError("Expected full, unshuffled ADE validation batches including padding")
+        # Every rank selects the same static batch shape, even for an all-padding tail.
+        with amp_autocast(ctx.device):
+            ids, maps = model.spatial_selections(images.to(ctx.device), k)
+        rows = expected[expected < n]
+        if len(rows):
+            owners[rows] += 1
+            for name, values in _batch_rows(ids, maps, components[:len(rows)], batch_size, k):
+                tables[name][rows] = values
+
+    # A single rank owns each row, so all small integer counts remain exact in FP32.
+    local = torch.cat((owners, *tables.values()), dim=1)
+    merged = all_reduce_sum(local.to(ctx.device)).cpu()
+    if not (merged[:, 0] == 1).all():
+        raise RuntimeError("ADE validation rows must be counted exactly once")
+    if not torch.isfinite(merged).all():
+        raise ValueError("Nonfinite spatial diagnostics")
+    if not ctx.is_main:
+        return None
+    scores, counts = {}, {}
+    parts = merged[:, 1:].split([values.size(1) for values in tables.values()], dim=1)
+    for name, table in zip(_POLICIES, parts, strict=True):
+        key = f"{name}_k{k}"
+        scores[key], counts[key] = _summarize(table, k)
+    return scores, counts
