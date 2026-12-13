@@ -7,6 +7,7 @@ Only the two fixed heads enter the simultaneous eight-contrast decision.
 """
 
 import argparse
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -23,8 +24,16 @@ else:
     from coverage_study_stats import _canonical, _close, _digest, _match, _require
 
 
-_MODES = ("seq", "merge")
-_ORDER = tuple(f"{mode}_{task}72" for mode in _MODES for task in ("hr", "ade"))
+_ORDER = ("seq_hr72", "merge_hr72", "merge_ade72", "seq_ade72")
+_PR27 = "1aae8d8be2176647bd4311cb7adf1a8443e9c946"
+# Byte digests of PR26/27 inputs.sha256 and their respective outputs.sha256.
+# Pinning the complete manifests also authenticates the original head and fit
+# report hashes that are absent from the transfer configs.
+_MANIFESTS = {
+    "inputs": "e2208dd8efb2bf9096d1ae07d2e9d56709dbc866d1f16366917547abf4155100",
+    "coverage": "8ce429944152f21a6dadf5393baaafc262b8a98f814dcefda3d5ee95c5e9b445",
+    "quota": "19fb6aaae3bc0b6abcb4cc2465ae1e9c076c55c919b8568b6e62f3f587c51c30",
+}
 _METHODS = coverage._CONTROLS + quota._HEADS
 _FIXED = ("f42_d2", "f43_d2")
 _DOWNSTREAM = ("hr_top1", "ade_top1", "ade_miou")
@@ -41,6 +50,28 @@ _PRE = (*_MAPS, "spatial_pre_teacher_hits", "spatial_quota_teacher_hits", "spati
 _COMMON_SITES = dict(teacher_overlap="spatial_teacher_overlap", grid_overlap="spatial_grid_overlap",
                      spacing_violation="spatial_spacing_violations")
 _SITES = _COMMON_SITES | _REPLAY
+_RECORD = {"image", "method", "maps_sha256", "dropped", "replacements", "selected", "owners"}
+_OWNERS = [i // 18 for i in range(72)]
+_GRID = {((2 * y + 1) * 37 // 16) * 37 + (2 * x + 1) * 37 // 18 for y in range(8) for x in range(9)}
+_NEAR = [{r * 37 + c for r in range(max(0, y - 1), min(37, y + 2))
+          for c in range(max(0, x - 1), min(37, x + 2))} for y in range(37) for x in range(37)]
+
+
+def _sources(root):
+    """Require completed trials and bind the replay to the ordered launcher manifests."""
+    for role in _ORDER:
+        status = root / f"{role}.status"
+        _require(status.is_file() and status.read_text().strip() == "0", f"{role}: missing or failed status")
+    for name, commit in (("coverage", quota._PR26), ("quota", _PR27)):
+        _require((root / f"{name}.commit").read_text().strip() == commit, f"wrong {name}.commit")
+    hashes = {}
+    for name, expected in _MANIFESTS.items():
+        raw = (root / f"{name}.sha256").read_bytes()
+        _require(sha256(raw).hexdigest() == expected, f"mismatched ordered {name}.sha256 manifest")
+        for line in raw.decode("ascii").splitlines():
+            digest, filename = line.split()
+            hashes[filename] = digest
+    return hashes["lookwhere/lookwhere_dinov2.pt"], {r: hashes[f"{r}/weights.pt"] for r in quota._FITS}
 
 
 def _nms(counters, merged):
@@ -66,6 +97,8 @@ def _nms(counters, merged):
 
 
 def _load(root):
+    base, weights = _sources(root)
+    sources = {r: dict(config=dict(checkpoint_sha256=base), checkpoint_sha256=v) for r, v in weights.items()}
     reports, rows, counts, signatures, evidence = {}, {}, {}, {}, {}
     for role in _ORDER:
         mode, suffix = role.split("_")
@@ -81,15 +114,6 @@ def _load(root):
             _require("score_merge" not in cfg, f"{role}: unexpected score_merge")
         signatures[role] = _nms(report["nms_counters"], mode == "merge")
 
-        # Replay has no training roles. Anchor the existing transfer validator
-        # to the first role's frozen extractor and eight distinct checkpoints.
-        if role == _ORDER[0]:
-            weights = {r: cfg["stage2"][r]["weights_sha256"] for r in quota._FITS}
-            _digest(cfg["checkpoint_sha256"], "extractor")
-            for name, value in weights.items():
-                _digest(value, name)
-            _require(len(set(weights.values())) == len(weights), "duplicate head weights")
-            sources = {r: dict(config=cfg, checkpoint_sha256=v) for r, v in weights.items()}
         rows[role], counts[role] = coverage._transfer(task, report, raw, sources, quota._FITS, "quota_study")
         reports[role] = report
         evidence[role] = dict(metrics_sha256=digest, per_image_sha256=image_digest,
@@ -103,9 +127,11 @@ def _load(root):
                      f"{role}/{method}: wrong replay fields")
 
     task_fields = {"task", *coverage._TASKS["hr"], *coverage._TASKS["ade"]}
-    shared = [{k: v for k, v in reports[r]["config"].items() if k not in task_fields} for r in _ORDER[:2]]
+    shared = [{k: v for k, v in reports[r]["config"].items() if k not in task_fields}
+              for r in ("seq_hr72", "seq_ade72")]
     _require(_canonical(shared[0]) == _canonical(shared[1]), "HR and ADE settings differ")
-    for seq, merge in zip(_ORDER[:2], _ORDER[2:], strict=True):
+    for task in ("hr", "ade"):
+        seq, merge = f"seq_{task}72", f"merge_{task}72"
         expected = dict(reports[seq]["config"], score_merge=True)
         _require(_canonical(reports[merge]["config"]) == _canonical(expected), f"{merge}: unpaired config")
         _require(_canonical(signatures[seq]) == _canonical(signatures[merge]), f"{merge}: NMS mismatch")
@@ -114,7 +140,7 @@ def _load(root):
             control = [{k: v for k, v in reports[role]["results"][m + "_k72"].items() if k != "knn_seconds"}
                        for role in (seq, merge)]
             _require(_canonical(control[0]) == _canonical(control[1]), f"{merge}/{m}: control scores differ")
-        if seq == "seq_ade72":
+        if task == "ade":
             for m in quota._HEADS:
                 _match(rows[merge][m], {k: rows[seq][m][k] for k in _PRE}, f"{m} pre-NMS")
     return reports, rows, counts, evidence, weights
@@ -132,6 +158,62 @@ def _check_quota(name, fields):
              f"{name}: impossible retained teacher counts")
 
 
+def _selection(line, role, method, image, row):
+    """Verify ordered patch geometry and reconstruct the unique pre-D2 quota sites."""
+    where = f"{role}/{method} image {image}"
+    pairs = json.loads(line, object_pairs_hook=list)
+    record = dict(pairs)
+    _require(len(pairs) == len(_RECORD) and record.keys() == _RECORD and record["method"] == method
+             and type(record["image"]) is int and record["image"] == image, where + ": selection schema or order")
+    _digest(record["maps_sha256"], where + " maps_sha256")
+
+    def ids(key, n, limit=37**2):
+        sites = record[key]
+        _require(isinstance(sites, list) and len(sites) == n
+                 and all(type(i) is int and 0 <= i < limit for i in sites), where + ": invalid " + key)
+        return sites
+
+    owners = ids("owners", 72, 4)
+    _require((owners if role == "seq_ade72" else sorted(owners)) == _OWNERS,
+             where + ": expected 18 picks per map in the specified order")
+    selected = ids("selected", 72)
+    picks, blocked = set(selected), set()
+    for site in selected:
+        _require(site not in blocked, where + ": duplicate or D2 collision")
+        blocked.update(_NEAR[site])
+    _require(len(picks & _GRID) == row["spatial_grid_overlap"][image], where + ": grid overlap")
+    dropped = ids("dropped", row["spatial_quota_dropped"][image])
+    added = ids("replacements", row["spatial_replacements"][image])
+    _require(dropped == sorted(set(dropped)) and set(dropped) <= blocked - picks
+             and added == sorted(set(added)) and set(added) <= picks, where + ": invalid drops or replacements")
+    initial = (picks - set(added)) | set(dropped)
+    _require(len(initial) == row["spatial_quota_unique"][image], where + ": invalid quota union")
+    return record["maps_sha256"], initial, picks
+
+
+def _audit(root, rows):
+    """Stream the two ADE passes in the writer's batch, head, rank-strided image order."""
+    roles = ("seq_ade72", "merge_ade72")
+    files = [f"selections-{rank}.jsonl" for rank in range(4)]
+    for role in roles:
+        _require({p.name for p in (root / role).glob("selections-*.jsonl")} == set(files),
+                 f"{role}: expected selection JSONLs for ranks 0..3")
+    for rank, filename in enumerate(files):
+        order = ((m, i) for start in range(rank, 2000, 64) for m in quota._HEADS
+                 for i in range(start, min(start + 64, 2000), 4))
+        with (root / roles[0] / filename).open("rb") as seq, (root / roles[1] / filename).open("rb") as merge:
+            for (method, image), a, b in zip(order, seq, merge, strict=True):
+                left, right = (rows[role][method] for role in roles)
+                h1, q1, p1 = _selection(a, roles[0], method, image, left)
+                h2, q2, p2 = _selection(b, roles[1], method, image, right)
+                where = f"{filename}/{method} image {image}"
+                _require(h1 == h2 and q1 == q2, where + ": FP32 map hash or quota union mismatch")
+                changed = len(p1 - p2)
+                for key in ("spatial_hits", "spatial_teacher_overlap", "spatial_retained_teacher_hits"):
+                    _require(abs(left[key][image] - right[key][image]) <= changed,
+                             where + ": impossible change in " + key)
+
+
 def _spatial(rows, results, scores, rates):
     totals = rows["grid"]["spatial_totals"]
     _require(len(totals) == 2000 and all(type(t) is int and (t == 0 or 3 <= t <= 37**2 // 3)
@@ -141,7 +223,9 @@ def _spatial(rows, results, scores, rates):
     # Keep the mask sampling frame fixed. Each resample has its own number of
     # crowded images and its own pooled component denominator.
     dense = hits[:, 0] >= 6
-    _require(dense.any() and hits[:, 1:].max() <= 72, "invalid crowded sample or hit budget")
+    _require(int(dense.sum()) == 852 and int(hits[dense, 0].sum()) == 9188,
+             "expected 852 crowded masks and 9188 crowded components")
+    _require(hits[:, 1:].max() <= 72, "invalid hit budget")
     crowded = hits * dense[:, None]
     for key, table in (("recall", hits), ("crowded", crowded)):
         for m, rate in coverage._rates(table, rows).items():
@@ -236,6 +320,7 @@ def compare(root: Path) -> dict:
     results = reports["seq_ade72"]["results"] | {
         k + "_k72": reports["merge_ade72"]["results"][m + "_k72"] for k, m in merged.items()}
     _spatial(ade, results, scores, rates)
+    _audit(root, rows)
     for m, rate in coverage._miou(ade, results).items():
         rates[m]["ade_miou"] = rate
     for m in names:
