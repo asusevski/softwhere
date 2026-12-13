@@ -7,6 +7,7 @@ from contextlib import nullcontext
 import torch
 
 from device_utils import all_reduce_sum, amp_autocast
+from distillation_protocol import GROUPS as DISTILLATION_GROUPS
 from sparsity_scores import COVERAGE_SOURCES, QUOTA_SOURCES, SPARSITY_SOURCES, TASK_GRADIENT_SOURCES
 import stage2_recall as recall
 from transfer_features import _GRID
@@ -19,11 +20,12 @@ _QUOTA = ("pre_teacher_hits", "quota_teacher_hits", "quota_unique", "retained_te
 
 
 def _study_heads(policies):
-    for labels in (SPARSITY_SOURCES, COVERAGE_SOURCES, QUOTA_SOURCES, TASK_GRADIENT_SOURCES):
+    for labels in (SPARSITY_SOURCES, COVERAGE_SOURCES, QUOTA_SOURCES, TASK_GRADIENT_SOURCES,
+                   *DISTILLATION_GROUPS):
         heads = {f"{label}_d2": label for label in labels}
         if len(policies) == len(_CONTROLS) + len(heads) and set(policies) == {*_CONTROLS, *heads}:
             return heads
-    raise ValueError("Expected the seven or eleven distance-2 study policies")
+    raise ValueError("Expected the seven, eleven or twelve distance-2 study policies")
 
 
 def _quota_rows(scores, teacher, picks):
@@ -84,7 +86,7 @@ def _batch_rows(ids, maps, components, batch_size, k, *, audit=None, indices=Non
 
     heads = _study_heads(ids)
     if set(maps) != set(heads.values()):
-        raise ValueError("Expected all seven or eleven spatial policies and their learned heads")
+        raise ValueError("Expected all seven, eleven or twelve spatial policies and their learned heads")
     for picks in ids.values():
         if (picks.device.type != "cpu" or picks.dtype != torch.long or picks.shape != (batch_size, k)
                 or ((picks < 0) | (picks >= _GRID**2)).any()
@@ -117,6 +119,13 @@ def _batch_rows(ids, maps, components, batch_size, k, *, audit=None, indices=Non
                     or not torch.isfinite(scores).all()):
                 raise ValueError("Expected finite FP32 learned maps for each spatial policy")
             values = torch.cat((values, recall._map_diagnostics(scores[:n], k)), dim=1)
+            if tuple(heads.values()) in DISTILLATION_GROUPS:
+                # Replay on the untimed mask pass. Each consecutive group of
+                # 18 picks must match its map's greedy selection exactly.
+                from patch_selection import select_per_map_nms_batched
+                if (scores.size(1) != 4 or k != 72
+                        or not torch.equal(picks, select_per_map_nms_batched(scores[:n], k, _GRID, 2))):
+                    raise ValueError(f"Incorrect distillation map allocation for {name}")
             if len(heads) == len(QUOTA_SOURCES):
                 values = torch.cat((values, _quota_rows(scores[:n], teacher, picks)), dim=1)
                 if audit is not None:

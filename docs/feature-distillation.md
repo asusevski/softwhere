@@ -22,3 +22,21 @@ Evaluate each seed's nine heads with the original frozen extractor, original Loo
 For every intervention and seed subtract the mean of the two same-seed control metrics. For all 20,000 paired whole-image bootstrap draws (seed 42), recompute each metric separately for the three policies before subtracting. Recompute pooled crowded recall over 9,188 eligible components in 852 images by resampling all 2,000 masks, including zero contributions. Recompute sampled mIoU over classes with nonempty union. Report percentile 95% intervals and two-sided Bonferroni intervals at 100 − 5/56 percent across seven interventions, two seeds and four endpoints.
 
 A candidate qualifies only if both adjusted crowded recall lower bounds exceed zero and both adjusted lower bounds for each of HR top-1, ADE patch top-1 and sampled mIoU reach −0.50 percentage points. Require valid patch budgets and allocation. Report baseline drift and effects against each control. Separately exclude the nine shared validation JPEGs identified in PR #29 (indices 44, 47, 48, 158, 161, 1163, 1165, 1277, 1558), keeping banks fixed. Report small recall, overlap, map diversity, spacing and performance as secondary outcomes. These reused splits are exploratory. Reserve untouched data for confirmation before any promotion.
+
+## Reproduce on one four-chip TPU host
+
+Use the same pinned LookWhere ViT-B/14 and mini-E2E weights, datasets and ignored W&B environment as the [Stage 2 gradient study](task-gradient.md). From a clean measured checkout run
+
+```bash
+uv sync --frozen --extra tpu
+export SOFTWHERE_BACKEND=tpu WANDB_MODE=online
+export WANDB_GROUP="distill-$(git rev-parse --short=7 HEAD)"
+./tpu/run_tpu_dist.sh tpu/verify_native.py --native-nms --compile --deterministic-knn
+./tpu/run_tpu_dist.sh tpu/verify_distillation.py
+./tpu/run_distillation_study.sh
+uv run --no-sync python -m lookwhere.distillation_stats "personal/$WANDB_GROUP" --stdout
+```
+
+Training supports `--lambda-cls` and `--lambda-pat`. Both default to zero. Set at most one positive weight for a fixed, warm S4 pilot. The teacher copy stays outside the optimizer, checkpoints and evaluation path. An inactive loss contributes zero and its raw value is unmeasured. Use the active coefficient when interpreting logged zeros.
+
+Transfer uses `--distillation-study` with nine ordered same-seed sources, sampling seed 42, K72, D2, compiled native NMS and deterministic native kNN. The pretrained extractor stays fixed across all twelve policies. The untimed mask pass checks that ordered IDs match four sequential 18-site selections. The separate synthetic smoke measures synchronized, warm teacher and patch-alignment calls at batch 16. These isolated costs include dispatch and exclude the shared selector. They are not estimates of end-to-end throughput.
