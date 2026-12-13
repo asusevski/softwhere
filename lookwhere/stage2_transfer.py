@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from modeling import LookWhereDownstream, TokenLearnerSelectorHead
 from patch_selection import CompiledNMS, native_selector, select_per_map_nms_batched
 from softwhere_experiment_utils import DEFAULT_HIGH_RES
+from stage2_data import training_batch_bytes
 from swap_features import _centers
 from transfer_features import _GRID
 from utils import upsample_grid_nn
@@ -72,6 +73,14 @@ def _source(folder, checkpoint_hash):
             or type(info["nms_distance"]) is not int or info["nms_distance"] not in (1, 2, 3)
             or type(weight) not in (int, float) or not math.isfinite(weight) or weight < 0):
         raise ValueError("Invalid Stage 2 selector configuration")
+    # Preserve the legacy provenance schema when the training job predates
+    # explicit transport. Frozen transfer always consumes the original FP32 crops.
+    if "transport" in config or "batch_bytes" in config:
+        mode = config.get("transport")
+        expected = training_batch_bytes(mode, config.get("batch_size"))
+        if type(config.get("batch_bytes")) is not int or config["batch_bytes"] != expected:
+            raise ValueError("Invalid Stage 2 training transport batch_bytes")
+        info.update(transport=mode, batch_bytes=expected)
     path = folder / "weights.pt"
     info["weights_sha256"] = _sha256(path)
     if report.get("checkpoint_sha256") != info["weights_sha256"]:

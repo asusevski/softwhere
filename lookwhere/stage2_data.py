@@ -10,9 +10,21 @@ from torch.utils.data import DataLoader, DistributedSampler
 from torchvision.datasets import ImageFolder
 
 if __package__:
-    from .softwhere_experiment_utils import image_transform
+    from .image_transport import bf16_transform
+    from .softwhere_experiment_utils import DEFAULT_HIGH_RES, image_transform
 else:
-    from softwhere_experiment_utils import image_transform
+    from image_transport import bf16_transform
+    from softwhere_experiment_utils import DEFAULT_HIGH_RES, image_transform
+
+
+def training_batch_bytes(mode, batch_size):
+    """Per-rank normalized image payload, excluding labels and host metadata."""
+    if mode not in ("fp32", "bf16"):
+        raise ValueError("Training transport must be fp32 or bf16")
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+    dtype = torch.bfloat16 if mode == "bf16" else torch.float32
+    return batch_size * 3 * DEFAULT_HIGH_RES**2 * dtype.itemsize
 
 
 class _TrainSampler(DistributedSampler):
@@ -49,19 +61,19 @@ def _digest(root, dataset):
     return digest.hexdigest()
 
 
-def make_loaders(root, *, rank, world_size, batch_size, workers, seed, pin_memory=False):
+def make_loaders(root, *, rank, world_size, batch_size, workers, seed, pin_memory=False, transport="fp32"):
     """Use transfer crops for both splits. Call train.sampler.set_epoch before each pass.
 
+    Only training may round the normalized FP32 crop to BF16 in the loader.
     Validation pads to equal rank lengths only. Deduplicate its original image
     indices across ranks before reporting metrics. Counts exclude all padding.
     """
-    if batch_size < 1:
-        raise ValueError("batch_size must be positive")
+    training_batch_bytes(transport, batch_size)
     root = Path(root)
-    transform = image_transform()
+    train_transform = bf16_transform() if transport == "bf16" else image_transform()
     try:
-        train = ImageFolder(root / "train", transform=transform)
-        val = _IndexedFolder(root / "val", transform=transform)
+        train = ImageFolder(root / "train", transform=train_transform)
+        val = _IndexedFolder(root / "val", transform=image_transform())
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"Missing or empty Imagenette split or class: {exc}") from exc
     if train.class_to_idx != val.class_to_idx:

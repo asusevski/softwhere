@@ -1532,3 +1532,34 @@ classification or segmentation numbers.
 - [LookWhere (project-e-2)](https://github.com/engichang1467/lookwhere/tree/project-e-2) — LookWhere fork used in this project
 - [TokenLearner: Adaptive Space-Time Tokenization for Videos (Ryoo et al., 2021)](https://arxiv.org/abs/2106.11297)
 - [arXiv:2505.18051](https://arxiv.org/abs/2505.18051)
+
+### BF16 input transport during full training
+
+To measure the effect of halving training image bytes, keep the selector, optimizer,
+losses and validation inputs in their usual precision. The extractor keeps its
+existing autocast policy. `stage2_train.py --transport bf16` rounds normalized
+518 × 518 crops on the host, copies a BF16 batch and widens it to FP32 on device
+before selection. Use `--transport fp32` for the matched control. Omitting the
+option keeps the original data path and supports old FP32 recovery files.
+
+On the prepared four-chip host, run the four fits in a fresh group.
+
+```bash
+WANDB_GROUP="bf16-$(git rev-parse --short HEAD)" ./tpu/run_bf16_study.sh
+```
+
+Seed 42 runs FP32 then BF16. Seed 43 reverses that order. Each fit starts
+from the same frozen ViT-B/14 and v10 head with a new AdamW optimizer
+(LR 3e-5, weight decay 0.01). The fixed 37 × 37 grid, four maps, 72 patches,
+distance 2, host NMS and unit map weight are common to all fits. Each epoch
+has 148 batches of 64 draws across the four chips, including three padded
+draws over 9,469 training images. Evaluate on 3,925 Imagenette images and
+2,000 ADE20K masks in FP32. Compare the sum of the three training intervals,
+with warm timings reported separately. The eight post-save diagnostic steps
+per fit are excluded from the 1,776 measured updates and the final weights.
+
+The study keeps one recovery file per fit on scratch via `--resume-output`.
+Use a fresh filename for a new fit. The default remains `OUTPUT/resume.pt`.
+Final weights, metrics and `outputs.sha256` stay in `personal/$WANDB_GROUP`.
+For each seed require ≥5% faster training and lower paired 95% bounds ≥−0.5 pp
+on both final top-1 and pooled small-object recall (20,000 whole-image resamples).

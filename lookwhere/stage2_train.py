@@ -1,9 +1,12 @@
 """Stage 2 pilot on Imagenette. Compare three equal curriculum phases to fixed 37."""
 
 import argparse
+from copy import copy
+import hashlib
 import json
 import math
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 
 import torch
@@ -15,8 +18,9 @@ from device_utils import (
     all_reduce_sum, amp_autocast, cleanup_distributed, init_distributed, load_state_dict_cpu,
     make_grad_scaler, seed_all, synchronize,
 )
+from image_transport import ImageTransport
 from softwhere_experiment_utils import default_ade_root
-from stage2_data import make_loaders
+from stage2_data import make_loaders, training_batch_bytes
 from stage2_model import Stage2Model
 from stage2_recall import DIAGNOSTIC_FIELDS, evaluate_recall
 from tokenlearner.checkpoint import capture_rng, restore_rng
@@ -48,6 +52,8 @@ def parse_args(argv=None):
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=16, help="Per replica")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--transport", choices=("fp32", "bf16"),
+                        help="Training image payload after CPU normalization (default fp32, evaluation stays fp32)")
     parser.add_argument("--profile-after-training", action="store_true",
                         help="Time unprofiled epochs, then trace a disposable replay after saving weights")
     parser.add_argument("--lr", type=float, default=3e-5)
@@ -55,6 +61,8 @@ def parse_args(argv=None):
                         help="Weight on spatial KL in CE + weight * KL (0 trains with CE alone)")
     parser.add_argument("--epochs", type=int, default=3, help="Positive multiple of three")
     parser.add_argument("--resume", type=Path, help="Resume an epoch boundary in a new output directory")
+    parser.add_argument("--resume-output", type=Path,
+                        help="Fresh intermediate checkpoint file (default OUTPUT/resume.pt)")
     parser.add_argument("--final-grid", type=int, choices=(18, 37),
                         help="Branch from progressive epoch two. Validation always uses grid 37.")
     args = parser.parse_args(argv)
@@ -114,6 +122,13 @@ def validate(model, loader, ctx):
     return hits.tolist()
 
 
+def _resume_config(config):
+    """Treat a pre-transport checkpoint as FP32 only when both new fields are absent."""
+    if "transport" not in config and "batch_bytes" not in config and "batch_size" in config:
+        return dict(config, transport="fp32", batch_bytes=training_batch_bytes("fp32", config["batch_size"]))
+    return config
+
+
 def _check_branch(state, config, model, optimizer, scaler, ctx):
     """Check a complete epoch-two save before changing any live training state."""
     required = {"config", "history", "weights", "optimizer", "scaler", "rng"}
@@ -129,7 +144,8 @@ def _check_branch(state, config, model, optimizer, scaler, ctx):
     # JSON also distinguishes False from 0 and 1.0 from 1 in these scalar configs.
     if (type(config["final_grid"]) is not int or config["final_grid"] not in (18, 37)
             or source["arm"] != "progressive" or source["epochs"] != 3
-            or json.dumps(state["config"], sort_keys=True) != json.dumps(source, sort_keys=True)):
+            or json.dumps(_resume_config(state["config"]), sort_keys=True)
+            != json.dumps(_resume_config(source), sort_keys=True)):
         raise ValueError("Branch requires the identical original progressive config")
     history = state["history"]
     if (not isinstance(history, list) or len(history) != 2
@@ -188,7 +204,7 @@ def restore(path, config, model, optimizer, scaler, ctx):
     state = load_state_dict_cpu(path)
     if branch:
         _check_branch(state, config, model, optimizer, scaler, ctx)
-    elif state["config"] != config:
+    elif _resume_config(state["config"]) != _resume_config(config):
         raise ValueError("Resume requires identical training data, initialization and schedule")
     history = state["history"]
     if not 0 < len(history) < config["epochs"] or len(state["rng"]) != ctx.world_size:
@@ -202,10 +218,12 @@ def restore(path, config, model, optimizer, scaler, ctx):
 
 
 def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile, *,
-                map_weight=1.0, diagnostic_steps=None, benchmark=False):
+                map_weight=1.0, diagnostic_steps=None, benchmark=False, transport=None):
     net.train()
     loader.sampler.set_epoch(epoch)
     batch = loader.batch_size * ctx.world_size
+    if transport is not None:
+        batch_bytes = training_batch_bytes(transport.mode, loader.batch_size)
     steps = diagnostic_steps or len(loader)
     if benchmark and ctx.enabled:
         dist.barrier()
@@ -222,7 +240,13 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
         with profile.step_context(len(tracker.step_indices), label="stage2_step"):
             with profile.record_scope("stage2_input"):
                 images, labels = next(iterator)
-                images, labels = images.to(ctx.device), labels.to(ctx.device)
+                if transport is None:
+                    images = images.to(ctx.device)
+                else:
+                    if images.nbytes != batch_bytes:
+                        raise ValueError("Unexpected training image payload size")
+                    images = transport.normalize(transport.copy(images))
+                labels = labels.to(ctx.device)
             optimizer.zero_grad(set_to_none=True)
             with profile.record_scope("stage2_forward"), amp_autocast(ctx.device):
                 logits, kl = net(images, resolution)
@@ -282,7 +306,68 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
                 kl=averages[1], grad_norm=averages[2], **extra)
 
 
+def _resume_path(args):
+    path = args.resume_output or args.output / "resume.pt"
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(f"Resume output already exists: {path}")
+    if any(path.resolve().is_relative_to((args.output / name).resolve())
+           for name in ("weights.pt", "metrics.json")):
+        raise ValueError("Resume output conflicts with a final run artifact")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _version(path):
+    stat = path.lstat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _publish_checkpoint(state, path, *, previous=None):
+    """Stage beside the destination. Only a previous epoch from this fit may be replaced."""
+    with TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        save_checkpoint_cpu(state, staged)
+        version = _version(staged)
+        if previous is None:
+            # Claim the name atomically even if another job started during training.
+            path.hardlink_to(staged)
+        else:
+            if _version(path) != previous:
+                raise FileExistsError(f"Resume output changed during training: {path}")
+            staged.replace(path)
+        return version
+
+
+def _pairing(model, sampler, epochs):
+    """Fingerprint DDP's initial trainable state and the exact planned padded index order."""
+    digest = hashlib.sha256()
+    for name, parameter in sorted(model.named_parameters()):
+        if parameter.requires_grad:
+            data = parameter.detach().cpu().contiguous()
+            digest.update(f"{name}\t{data.dtype}\t{tuple(data.shape)}\n".encode())
+            digest.update(data.reshape(-1).view(torch.uint8).numpy())
+    # DistributedSampler shuffles with its own epoch generator. Reconstruct each
+    # rank's schedule without touching the loader, the live sampler or the RNG.
+    schedule = copy(sampler)
+    orders = []
+    for epoch in epochs:
+        order = hashlib.sha256()
+        schedule.set_epoch(epoch)
+        for rank in range(schedule.num_replicas):
+            schedule.rank = rank
+            order.update(json.dumps(list(schedule), separators=(",", ":")).encode())
+        orders.append(order.hexdigest())
+    return dict(initial_trainable_sha256=digest.hexdigest(), epoch_order_sha256=orders)
+
+
 def fit(args, ctx, model, train, val, config, run, name):
+    if ctx.is_main:
+        resume_path = _resume_path(args)
+        resume_version = None
+    transport = None
+    if "transport" in config:
+        transport = ImageTransport(config["transport"], ctx.device)
+        transport.verify()
     optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
                                   lr=args.lr, weight_decay=config["weight_decay"])
     scaler = make_grad_scaler(ctx.device)
@@ -294,6 +379,9 @@ def fit(args, ctx, model, train, val, config, run, name):
         raise ValueError("Final grid must match the recorded branch config")
     history = restore(args.resume, config, model, optimizer, scaler, ctx)
     first = len(history)
+    pairing = None
+    if transport is not None and ctx.is_main:
+        pairing = _pairing(model, train.sampler, range(first, args.epochs))
     separate = args.profile_after_training
     if separate and len(train) < 8:
         raise ValueError("Separate profiling needs three warmup and five active training batches")
@@ -305,7 +393,7 @@ def fit(args, ctx, model, train, val, config, run, name):
         for epoch in range(first, args.epochs):
             resolution = args.final_grid or resolution_at(args.arm, epoch, args.epochs)
             row = train_epoch(net, train, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile,
-                              map_weight=config.get("map_weight", 1.0), benchmark=separate)
+                              map_weight=config.get("map_weight", 1.0), benchmark=separate, transport=transport)
             started = time.perf_counter()
             val_hits = validate(model, val, ctx)
             ade = evaluate_recall(model, ctx, args.ade_root, args.batch_size, args.workers, k=config["k"])
@@ -325,11 +413,11 @@ def fit(args, ctx, model, train, val, config, run, name):
                     run.log({f"epoch/{k}": v for k, v in row.items()})
                 weights = {part: getattr(model, part).state_dict() for part in PARTS}
                 if rng is not None:
-                    save_checkpoint_cpu(dict(config=config, history=history, weights=weights, rng=rng,
-                                             optimizer=optimizer.state_dict(), scaler=scaler.state_dict()),
-                                        args.output / "resume.pt")
+                    state = dict(config=config, history=history, weights=weights, rng=rng,
+                                 optimizer=optimizer.state_dict(), scaler=scaler.state_dict())
+                    resume_version = _publish_checkpoint(state, resume_path, previous=resume_version)
                 else:
-                    save_checkpoint_cpu(weights, args.output / "weights.pt")
+                    _publish_checkpoint(weights, args.output / "weights.pt")
             if ctx.enabled:
                 dist.barrier()
 
@@ -342,7 +430,7 @@ def fit(args, ctx, model, train, val, config, run, name):
         diagnostic = StepPerfTracker(device=ctx.device, warmup_steps=3)
         with profile:
             train_epoch(net, train, epoch, resolution, optimizer, scaler, ctx, None, diagnostic, profile,
-                        map_weight=config.get("map_weight", 1.0), diagnostic_steps=8)
+                        map_weight=config.get("map_weight", 1.0), diagnostic_steps=8, transport=transport)
         saved = load_state_dict_cpu(args.output / "weights.pt")
         for part in PARTS:
             getattr(model, part).load_state_dict(saved[part])
@@ -371,12 +459,16 @@ def fit(args, ctx, model, train, val, config, run, name):
     metrics = dict(config=config, history=history, val_hits=val_hits, ade=ade, final=final,
                    checkpoint_sha256=fingerprint(weights_path), first_epoch=first,
                    wandb_url=run.url if is_wandb_active(run) else None)
+    if pairing is not None:
+        metrics["pairing"] = pairing
     if nms_counters is not None:
         metrics["nms_counters"] = nms_counters
     if separate:
         metrics["profile_after_training"] = True
     path = args.output / "metrics.json"
-    path.write_text(json.dumps(metrics, allow_nan=False, indent=2) + "\n")
+    encoded = json.dumps(metrics, allow_nan=False, indent=2) + "\n"
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(encoded)
     print(f"Saved {path} {final}", flush=True)
     profile.log_to_wandb(run, perf_tracker=tracker, title=name, extra_metrics=final)
     if is_wandb_active(run):
@@ -392,15 +484,20 @@ def train_stage2(args, ctx):
     if ctx.enabled:
         dist.barrier()
     seed_all(args.seed, ctx.device)
+    mode = args.transport or "fp32"
     train, val, info = make_loaders(args.root, rank=ctx.rank, world_size=ctx.world_size,
                                     batch_size=args.batch_size, workers=args.workers, seed=args.seed,
-                                    pin_memory=ctx.device.type == "cuda")
+                                    pin_memory=ctx.device.type == "cuda", transport=mode)
     config = dict(**info, arm=args.arm, seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
                   world_size=ctx.world_size, k=72, lr=args.lr, weight_decay=0.01, map_weight=args.map_weight,
                   workers=args.workers, device=ctx.device.type, grid=37, nms_distance=2, foveas=args.foveas,
                   steps_per_epoch=len(train), draws_per_epoch=len(train) * args.batch_size * ctx.world_size,
                   checkpoint_sha256=fingerprint(args.checkpoint))
     name = f"stage2-{args.arm}-seed{args.seed}-lambda{args.map_weight:g}"
+    # Keep the legacy config and input path for commands without either new flag.
+    if args.transport is not None or args.resume_output is not None:
+        config.update(transport=mode, batch_bytes=training_batch_bytes(mode, args.batch_size))
+        name += f"-{mode}"
     if args.fresh_head:
         # Record the actual initialized tensors before logging or restoring a resume.
         model = Stage2Model(args.checkpoint, None, ctx.device, len(info["classes"]), k=config["k"],
