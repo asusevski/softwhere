@@ -30,7 +30,7 @@ uv sync --frozen --extra tpu
 export SOFTWHERE_BACKEND=tpu WANDB_MODE=online
 export WANDB_GROUP="distance-$(git rev-parse --short=7 HEAD)"
 ./tpu/run_tpu_dist.sh tpu/verify_tpu.py
-./tpu/run_tpu_dist.sh tpu/verify_native.py --native-nms --compile --deterministic-knn
+./tpu/run_tpu_dist.sh tpu/verify_native.py --native-nms --compile --deterministic-knn --distance-study
 ./tpu/run_distance_study.sh
 uv run --no-sync python -m lookwhere.distance_stats "personal/$WANDB_GROUP" --stdout
 ```

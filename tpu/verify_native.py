@@ -111,7 +111,7 @@ def check_quota(ctx):
     print(f"Quota value and gradients verified rank={ctx.rank}", flush=True)
 
 
-def check_kernels(ctx, *, compile_nms=False, deterministic=False, sparsity_study=False):
+def check_kernels(ctx, *, compile_nms=False, deterministic=False, sparsity_study=False, distance_study=False):
     rng = torch.Generator().manual_seed(42 + ctx.rank)
     select = CompiledNMS() if compile_nms else select_per_map_nms_native
     # At d=2 even 127 picks block at most 1143 of 1369 sites. Use a small
@@ -123,6 +123,8 @@ def check_kernels(ctx, *, compile_nms=False, deterministic=False, sparsity_study
             cases.extend([(37, k, 1, 1), (37, k, 1, 2)])
         # All learned heads share the student shape. Grid bypasses NMS.
         cases.append((37, k, 4, 2))
+    if distance_study:
+        cases.extend([(37, 72, 1, 3), (37, 72, 4, 1), (37, 72, 4, 3)])
     for grid, k, width, distance in cases:
         # Include a flat map and repeated scores. The small grid forces fallback.
         maps = torch.randint(16, (16, width, grid * grid), generator=rng).float()
@@ -188,11 +190,15 @@ if __name__ == "__main__":
     parser.add_argument("--score-merge", action="store_true", help="Check compiled score order and quotas")
     parser.add_argument("--quota-study", action="store_true",
                         help="Verify rank and spatial quotas, losses and selector gradients")
+    parser.add_argument("--distance-study", action="store_true",
+                        help="Check all compiled teacher and student distances at K72")
     parser.add_argument("--sparsity-study", action="store_true",
                         help="Check teacher d1/d2 and four-map student d2 NMS at k=16, 72 and 128")
     args = parser.parse_args()
     if args.compile and not args.native_nms:
         parser.error("--compile requires --native-nms")
+    if args.distance_study and not args.compile:
+        parser.error("--distance-study requires --compile")
     context = init_distributed()
     try:
         if args.coverage_study:
@@ -202,6 +208,6 @@ if __name__ == "__main__":
         if args.quota_study:
             check_quota(context)
         check_kernels(context, compile_nms=args.compile, deterministic=args.deterministic_knn,
-                      sparsity_study=args.sparsity_study)
+                      sparsity_study=args.sparsity_study, distance_study=args.distance_study)
     finally:
         cleanup_distributed()
