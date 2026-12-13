@@ -1,5 +1,6 @@
 """Transfer only the learned Stage 2 selection policies to frozen LookWhere features."""
 
+from functools import partial
 import hashlib
 import json
 import math
@@ -10,7 +11,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from modeling import LookWhereDownstream, TokenLearnerSelectorHead
-from patch_selection import CompiledNMS, native_selector, select_per_map_nms_batched
+from patch_selection import CompiledNMS, native_selector, select_per_map_nms_batched, select_score_merge
 from softwhere_experiment_utils import DEFAULT_HIGH_RES
 from stage2_data import training_batch_bytes
 from swap_features import _centers
@@ -111,7 +112,7 @@ class Stage2Transfer(nn.Module):
     """Use one original MLP selector backbone, prefix and extractor for every policy."""
 
     def __init__(self, checkpoint: Path, sources: dict[str, Path], device: torch.device,
-                 distances: tuple[int, ...], *, native_nms=False, compile_nms=False):
+                 distances: tuple[int, ...], *, native_nms=False, compile_nms=False, score_merge=False):
         super().__init__()
         if not sources:
             raise ValueError("Expected at least one Stage 2 source")
@@ -120,9 +121,12 @@ class Stage2Transfer(nn.Module):
         self.labels = tuple(sources)
         self.native_nms = native_nms
         self.compile_nms = compile_nms
+        self.score_merge = score_merge
         self.compiled_nms = CompiledNMS()
         self.distances = tuple(distances)
         self.methods = methods(self.labels, self.distances)
+        if score_merge and self.distances != (2,):
+            raise ValueError("Score merge requires distance 2 only")
         digest = _sha256(checkpoint)
         self.model = LookWhereDownstream(str(checkpoint), DEFAULT_HIGH_RES, num_classes=0, k=16,
                                          is_cls=True, device=device, head_type="mlp")
@@ -130,6 +134,8 @@ class Stage2Transfer(nn.Module):
         self.heads = nn.ModuleList()
         for label, folder in sources.items():
             path, info = _source(folder, digest)
+            if score_merge and info["foveas"] != 4:
+                raise ValueError("Score merge requires four-map Stage 2 heads")
             head = TokenLearnerSelectorHead(
                 dim=self.model.selector.model.embed_dim, num_tokens=info["foveas"],
                 variant="v10", sr_mode="conv", sr_ratio=self.model.selector.resolution_multiplier,
@@ -150,6 +156,8 @@ class Stage2Transfer(nn.Module):
         batch = len(images)
         if not batch or not budgets or len(set(budgets)) != len(budgets):
             raise ValueError("Expected a nonempty batch and distinct transfer budgets")
+        if self.score_merge and tuple(budgets) != (72,):
+            raise ValueError("Score merge requires k=72 only")
         grids = {k: grid_ids(k) for k in budgets}
         with torch.autocast(images.device.type, enabled=False):
             selected = self.model.selector(images.float(), fp32_resize=True)
@@ -175,6 +183,10 @@ class Stage2Transfer(nn.Module):
                 teacher, *students = host.split(widths, dim=1)
                 order = teacher[:, 0].argsort(dim=-1, descending=True, stable=True)
 
+        select_learned = select
+        if self.score_merge:
+            select_learned = (partial(self.compiled_nms, score_merge=True) if self.compile_nms
+                              else select_score_merge)
         for k, grid in grids.items():
             policies = {
                 "lookwhere": (select(teacher, k, _GRID, min_dist=1) if self.native_nms
@@ -186,7 +198,7 @@ class Stage2Transfer(nn.Module):
                 policies["lookwhere_d3"] = select(teacher, k, _GRID, min_dist=3)
             for label, scores in zip(self.labels, students, strict=True):
                 for d in self.distances:
-                    policies[f"{label}_d{d}"] = select(scores, k, _GRID, min_dist=d)
+                    policies[f"{label}_d{d}"] = select_learned(scores, k, _GRID, min_dist=d)
             yield k, prefix, policies, students
         # Both callers exhaust this iterator. Defer the native check until the
         # CPU already has the features or the diagnostic rows.

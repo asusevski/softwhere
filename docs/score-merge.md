@@ -24,3 +24,18 @@ Report unsuppressed top-18 union size, teacher matches retained and lost, replac
 Run one job at a time on four TPU v6e chips. Use 5,000 ImageNet-HR images, 20,210 ADE training images and 2,000 ADE validation images. Apply leave-one-out 3-NN for HR and 20-NN for sampled ADE patches. Keep the matched CPU score check outside timing. Repeat the baseline on HR first, then the candidate on HR, candidate on ADE, and baseline on ADE. Log end-to-end and warmed rates separately. Each timed pass covers all eleven policies, so no individual selector speedup can be inferred.
 
 Publish W&B runs, separate XProf captures, bootstrap intervals and inline figures. Withhold the policy decision if parity or provenance checks fail. This ViT-B/14 comparison is separate from the ViT-S Table 12 benchmark.
+
+## Reproduction on the prepared four-chip host
+
+Use the two complete prior study directories on the persistent disk. The comparison downloads alone do not include the eight model checkpoints. Keep the W&B key in the ignored `.env`. Use a new group and a clean checkout for each attempt.
+
+```bash
+uv sync --frozen --extra tpu
+export SOFTWHERE_BACKEND=tpu WANDB_MODE=online
+export WANDB_GROUP="merge-$(git rev-parse --short=7 HEAD)"
+./tpu/run_tpu_dist.sh tpu/verify_native.py --native-nms --compile --deterministic-knn --score-merge
+./tpu/run_merge_study.sh personal/coverage-0a5fdbd personal/quota-1aae8d8
+uv run --no-sync python -m lookwhere.merge_study_stats "personal/$WANDB_GROUP" > "personal/$WANDB_GROUP/comparison.json"
+```
+
+The launcher checks both studies and reruns sequential selection on the same revision. Both arms use `--quota-study --merge-replay`. Only the candidate receives `--score-merge`. The untimed ADE pass writes one `selections-RANK.jsonl` file per chip. Each line identifies the image and head, the FP32 input score digest, the ordered selected patch IDs, the winning maps and the changes from the unsuppressed top-18 union. Compare digests by image and head across arms before interpreting the results. Drops count unique missing sites, while replacements include sites needed to fill duplicate nominations.

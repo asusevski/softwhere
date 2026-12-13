@@ -68,6 +68,10 @@ def parse_args(argv=None):
                        help="Pair baseline and coverage-trained FP32 heads at 72 patches on full splits")
     study.add_argument("--quota-study", action="store_true",
                        help="Compare eight fixed, mixture and quota heads at 72 patches on full splits")
+    parser.add_argument("--merge-replay", action="store_true",
+                        help="Audit quota sites, replacements and map ownership in a paired study")
+    parser.add_argument("--score-merge", action="store_true",
+                        help="Choose the best available score across all maps with remaining slots")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, help="Smoke test only, images per split")
     args = parser.parse_args(argv)
@@ -89,6 +93,10 @@ def parse_args(argv=None):
         parser.error("--distances requires --stage2-source")
     if args.compile and not args.native_nms:
         parser.error("--compile requires --native-nms")
+    if args.merge_replay and not args.quota_study:
+        parser.error("--merge-replay requires --quota-study")
+    if args.score_merge and not args.merge_replay:
+        parser.error("--score-merge requires --merge-replay")
     if args.sparsity_study or args.coverage_study or args.quota_study:
         from sparsity_scores import study_sources
 
@@ -326,8 +334,14 @@ def run_eval(args, ctx):
             needed = count * 768 * 4 * (10 if args.task == "ade" else 1)
             if shutil.disk_usage(shards).free < needed + 2 * 1024**3:
                 raise RuntimeError(f"Insufficient shard space for {needed / 1024**3:.1f} GiB plus 2 GiB reserve")
+        merge = getattr(args, "score_merge", False)
         model = Stage2Transfer(args.checkpoint, args.stage2_source, ctx.device, distances,
-                               native_nms=native_nms, compile_nms=compile_nms).eval()
+                               native_nms=native_nms, compile_nms=compile_nms, score_merge=merge).eval()
+        if getattr(args, "merge_replay", False):
+            config["merge_replay"] = True
+            if merge:
+                config["score_merge"] = True
+            name += "-score-merge" if merge else "-sequential"
         for field in ("head", "nms_distance", "foveas"):
             del config[field]
         config.update(methods=keys, stage2=model.provenance, distances=list(distances),
@@ -392,7 +406,10 @@ def run_eval(args, ctx):
                 if ctx.enabled:
                     dist.barrier()
                 started = time.perf_counter()
-                spatial = evaluate_spatial(model, ctx, args.ade_root, args.batch_size, args.workers, args.budgets[0])
+                spatial = evaluate_spatial(
+                    model, ctx, args.ade_root, args.batch_size, args.workers, args.budgets[0],
+                    audit_dir=args.output if config.get("merge_replay") else None,
+                )
                 extra_timing.update(slowest(ctx, spatial_seconds=time.perf_counter() - started))
                 if ctx.is_main:
                     merge_spatial(results, counts, spatial)

@@ -80,3 +80,27 @@ def test_quota_frozen_transfer_provenance_and_spatial_padding(weights, tmp_path,
             kept = row["spatial_retained_teacher_hits"][i]
             assert 0 <= kept <= row["spatial_quota_teacher_hits"][i] <= unique <= 72
             assert kept <= row["spatial_teacher_overlap"][i]
+
+    # Replay both policies through the full padded loader. Each real row must
+    # appear once per learned head. Hash the same input maps before selection.
+    audits = []
+    for flag in (False, True):
+        model.score_merge = flag
+        folder = tmp_path / ("merged" if flag else "sequential")
+        folder.mkdir()
+        _, counts = spatial.evaluate_spatial(model, _ctx(), split, 3, 0, 72, audit_dir=folder)
+        log = (folder / "selections-0.jsonl").read_text().splitlines()
+        observations = [json.loads(line) for line in log]
+        assert len(observations) == 5 * len(sources)
+        seen = {}
+        for item in observations:
+            i, method = item["image"], item["method"]
+            assert i < 5 and (i, method) not in seen
+            seen[i, method] = item["maps_sha256"]
+            row = counts[method + "_k72"]
+            assert row["spatial_quota_dropped"][i] == len(item["dropped"])
+            assert row["spatial_replacements"][i] == len(item["replacements"])
+            for j in range(4):
+                assert row[f"spatial_map{j}_picks"][i] == item["owners"].count(j) == 18
+        audits.append(seen)
+    assert audits[0] == audits[1]

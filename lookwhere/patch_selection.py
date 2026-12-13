@@ -130,6 +130,58 @@ def select_per_map_nms_native(
     return torch.cat(picks, dim=1).long()
 
 
+def _score_merge_shape(maps, k, grid, min_dist):
+    shape = _selection_shape(maps, k, grid, min_dist)
+    if maps.dtype != torch.float32 or (shape[1], grid, k, min_dist) != (4, 37, 72, 2):
+        raise ValueError("Score merge requires four FP32 maps, grid 37, k=72 and min_dist=2")
+    return shape
+
+
+@torch.no_grad()
+def select_score_merge(
+    maps: torch.Tensor, k: int, grid: int, min_dist: int = 2, *, return_maps: bool = False
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Pick the best available raw score across maps with quota left.
+
+    Return [B, 72] long patch IDs in selection order and optionally the winning
+    map IDs. All four maps share the same D2 exclusion mask. Before the final
+    pick at most 71 * 9 sites are blocked, so every map can fill its 18 slots.
+    As for native NMS, the caller checks finiteness at its existing sync point.
+    """
+    batch, width, n = _score_merge_shape(maps, k, grid, min_dist)
+    flat = torch.arange(n, device=maps.device, dtype=torch.int32)
+    labels = torch.arange(width, device=maps.device, dtype=torch.int32)
+    axis = torch.arange(grid, device=maps.device, dtype=torch.int32)
+    # Only encode the tie break. Preserve even a one-ULP score difference.
+    priority = flat * width + labels[:, None]
+    sentinel = flat.new_full((), n * width)
+    available = torch.ones((batch, n), device=maps.device, dtype=torch.bool)
+    remaining = flat.new_full((batch, width), k // width)
+    # Keep invalid rows indexable until the caller reports nonfinite scores.
+    invalid = maps.isnan()
+    picks, owners = [], []
+    for _ in range(k):
+        eligible = available[:, None, :] & (remaining[:, :, None] > 0)
+        best = maps.masked_fill(~eligible, -torch.inf).amax((1, 2), keepdim=True)
+        winners = eligible & ((maps == best) | invalid)
+        code = torch.where(winners, priority, sentinel).flatten(1).amin(1, keepdim=True)
+        pick = torch.div(code, width, rounding_mode="trunc")
+        owner = code - pick * width
+        picks.append(pick)
+        if return_maps:
+            owners.append(owner)
+        remaining = remaining - (labels == owner).to(torch.int32)
+        row = torch.div(pick, grid, rounding_mode="trunc")
+        col = pick - row * grid
+        near_y = (axis - row).abs() < min_dist
+        near_x = (axis - col).abs() < min_dist
+        available = available & ~(near_y.unsqueeze(2) & near_x.unsqueeze(1)).flatten(1)
+    ids = torch.cat(picks, dim=1).long()
+    if return_maps:
+        return ids, torch.cat(owners, dim=1).long()
+    return ids
+
+
 class CompiledNMS:
     """Rank-local static graphs for the discrete native selection only.
 
@@ -142,17 +194,21 @@ class CompiledNMS:
         self._calls = {}
 
     @torch.no_grad()
-    def __call__(self, maps: torch.Tensor, k: int, grid: int, min_dist: int = 2) -> torch.Tensor:
-        batch, num_maps, _ = _selection_shape(maps, k, grid, min_dist)
+    def __call__(self, maps: torch.Tensor, k: int, grid: int, min_dist: int = 2, *,
+                 score_merge: bool = False) -> torch.Tensor:
+        shape = _score_merge_shape if score_merge else _selection_shape
+        batch, num_maps, _ = shape(maps, k, grid, min_dist)
         if not k or not batch:
             return maps.new_empty((batch, k), dtype=torch.long)
-        key = (maps.device, maps.dtype, batch, num_maps, grid, k, min_dist)
+        key = (maps.device, maps.dtype, batch, num_maps, grid, k, min_dist, score_merge)
         kernel = self._kernels.get(key)
         if kernel is None:
             # Only the tensor changes between calls. Dynamo can specialize the
             # quota, number of greedy steps and geometric exhaustion bound.
+            selector = select_score_merge if score_merge else select_per_map_nms_native
+
             def select(scores):
-                return select_per_map_nms_native(scores, k, grid, min_dist)
+                return selector(scores, k, grid, min_dist)
 
             kernel = maybe_compile(select, maps.device, enable=True, fullgraph=True, dynamic=False)
 
@@ -169,8 +225,9 @@ class CompiledNMS:
         calls = sum(self._calls.values())
         signatures = [
             dict(device=str(device), dtype=str(dtype), batch=batch, num_maps=width,
-                 grid=grid, k=k, min_dist=distance, calls=count)
-            for (device, dtype, batch, width, grid, k, distance), count in self._calls.items()
+                 grid=grid, k=k, min_dist=distance, calls=count,
+                 **({"score_merge": True} if merge else {}))
+            for (device, dtype, batch, width, grid, k, distance, merge), count in self._calls.items()
         ]
         return dict(calls=calls, specializations=len(signatures),
                     cache_hits=calls - len(signatures), signatures=signatures)
