@@ -1085,6 +1085,46 @@ ordered output hashes before interpreting throughput.
   combined workload fails to improve in either order. A positive result
   applies to this specific evaluation setup. Test training independently.
 
+### Matched spacing on final Stage 2 weights
+
+Use the two completed Stage 2 directories for each seed. Each contains
+`metrics.json` and **final** `weights.pt`. Set `s42` and `s43` to their
+parents. Each parent must contain `fixed` and `progressive` subdirectories.
+
+```bash
+set -e
+s42=personal/stage2-seed42
+s43=personal/stage2-seed43
+out=personal/spacing
+mkdir "$out"
+export SOFTWHERE_BACKEND=tpu WANDB_GROUP=spacing SOFTWHERE_XPROF=1
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+for key in f42 p42 p43 f43; do
+  src="$s42"
+  arm=fixed
+  if [[ $key == *43 ]]; then src="$s43"; fi
+  if [[ $key == p* ]]; then arm=progressive; fi
+  ./tpu/run_tpu_dist.sh lookwhere/stage2_spacing.py \
+    --source "$src/$arm" --output "$out/$key" --batch-size 16 --workers 4
+done
+uv run --no-sync python lookwhere/spacing_stats.py "$out" > "$out/comparison.json"
+uv run --no-sync python lookwhere/spacing_plot.py "$out"
+```
+
+Each forward pass shares frozen selector tokens. Compare 72 unique picks on
+the 37×37 grid at Chebyshev distances 1 (unique only), 2 and 3. Score the
+four learned maps and the single LookWhere map at the same distances. The
+teacher selection uses the same trained extractor and classifier as the
+student within each checkpoint. Its classification score depends on that
+checkpoint. Distance 2 must exactly reproduce the original per-image student
+correctness and both policies' ADE region counts.
+
+The primary outcome is pooled small-component recall on 2,000 ADE20K masks.
+Resample whole images within each checkpoint for five paired contrasts.
+Report both seeds separately. Keep the ≥6-component subset, overlap with
+distance 2, fallback picks and Imagenette accuracy as diagnostics. The timed
+pass covers all six policies together. Profile a separate Imagenette window.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:
