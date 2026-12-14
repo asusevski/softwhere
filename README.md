@@ -1563,3 +1563,48 @@ Use a fresh filename for a new fit. The default remains `OUTPUT/resume.pt`.
 Final weights, metrics and `outputs.sha256` stay in `personal/$WANDB_GROUP`.
 For each seed require ≥5% faster training and lower paired 95% bounds ≥−0.5 pp
 on both final top-1 and pooled small-object recall (20,000 whole-image resamples).
+
+### Full sparsity sweep with frozen heads
+
+Use the parent training group from the FP32/BF16 study. The launcher checks each
+file hash, seed, training precision, initialization, epoch index order and update
+configuration. Keep the four subdirectories `f42`, `b42`, `b43`, `f43` together.
+
+```bash
+export SOFTWHERE_BACKEND=tpu WANDB_MODE=online
+./tpu/run_tpu_dist.sh tpu/verify_native.py --native-nms --compile --deterministic-knn --sparsity-study
+SOFTWHERE_KNN_TILE=1024x8192 WANDB_GROUP="sparsity-$(git rev-parse --short HEAD)" \
+  ./tpu/run_sparsity_study.sh "$TRAINING_GROUP"
+```
+
+The six trials cover ImageNet-HR and ADE20K at 16, 72 and 128 patches in
+HR → ADE, ADE → HR, HR → ADE order. Use the same tile for all trials.
+`--sparsity-study` compares the four distance-2 heads, original LookWhere,
+distance-2 LookWhere and a uniform grid on identical FP32 inputs. All use
+the shared frozen ViT-B/14 extractor. This tests the effect of training
+transport on learned selection, with no classifier or extractor updates.
+
+- **Extraction** warms three batches before restarting the loader for a full
+  pass. Images/s uses the slowest synchronized rank and excludes scratch writes,
+  kNN, mask analysis and the separate eight-batch XProf replay. It measures
+  all seven policies together. Compare budgets at fixed policy count.
+- **Scoring** distributes complete policy banks across the four chips. Every
+  query sees the global bank after removal of sampler padding. The accelerator
+  scores use deterministic kNN. An untimed matched CPU control on the same
+  features measures sensitivity to FP32 rounding. Class ties use the lowest
+  label. Store both sets of predictions with the per-image counts.
+- **Quality** uses leave-one-out 3-NN on all 5,000 ImageNet-HR images and
+  20-NN on ten sampled positions per ADE20K image (20,210 train, 2,000 val).
+  Ignore void positions. Sampled mIoU excludes classes with zero union.
+  Recompute component coverage and overlap in a separate full-mask pass.
+  Diagnostics include recall with ≥6 small components, teacher/grid overlap,
+  spacing violations, map Jaccard, peak collisions and entropy.
+- **Analysis** uses 20,000 paired whole-image bootstrap draws with seed 42 on
+  `per_image.json`. Compare the four learned heads to each control at fixed
+  budget and pair BF16 against FP32 within seed. Recompute pooled IoU in each
+  draw. Treat intervals as pointwise and conditional on the frozen banks.
+  Check both seeds before interpreting any efficiency gain as reproducible.
+
+Feature shards live on boot scratch and are removed after scoring. Keep the
+smaller reports and the source checkpoints on persistent storage. Inspect the
+linked PR results for the training hashes, hardware timings and comparisons.
