@@ -171,7 +171,10 @@ class TokenLearnerSelectorHead(nn.Module):
         # logsumexp = differentiable soft union of the S maps.
         return torch.logsumexp(attn, dim=1, keepdim=True)
 
-    def forward(self, x):
+    def forward(self, x, *, return_sr_logits=False):
+        """Optionally return individual SR logits before softplus and aggregation."""
+        if return_sr_logits and self.sr_refine is None:
+            raise ValueError("return_sr_logits requires a convolutional SR head")
         # x: (B, N, dim), N a perfect square (the low-res selector grid).
         b, n, _ = x.shape
         g = int(math.isqrt(n))
@@ -190,6 +193,8 @@ class TokenLearnerSelectorHead(nn.Module):
                 i=self.sr_ratio,
                 j=self.sr_ratio,
             )
+            if return_sr_logits:
+                return sr
             attn = F.softplus(sr) + 1e-6
             self._last_attn_sr = attn
 

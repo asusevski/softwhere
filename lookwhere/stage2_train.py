@@ -1,0 +1,266 @@
+"""Stage 2 pilot on Imagenette. Compare three equal curriculum phases to fixed 37."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+import time
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel
+
+from device_utils import (
+    all_reduce_sum, amp_autocast, cleanup_distributed, init_distributed, load_state_dict_cpu,
+    make_grad_scaler, seed_all, synchronize,
+)
+from softwhere_experiment_utils import default_ade_root
+from stage2_data import make_loaders
+from stage2_model import Stage2Model
+from stage2_recall import evaluate_recall
+from tokenlearner.checkpoint import capture_rng, restore_rng
+from tokenlearner.device import save_checkpoint_cpu  # Atomic replacement of the last complete epoch.
+from transfer_eval import fingerprint
+from wandb_xprof import (
+    StepPerfTracker, XProfCapture, finish_distributed_run, init_wandb_run,
+    is_wandb_active, log_checkpoint_artifact,
+)
+
+HERE = Path(__file__).resolve().parent
+PARTS = ("head", "extractor", "classifier")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arm", required=True, choices=["fixed", "progressive"])
+    parser.add_argument("--output", required=True, type=Path, help="Fresh output directory")
+    parser.add_argument("--root", type=Path, default=HERE.parent / "Open-TokenLearner/data/imagenette2-320")
+    parser.add_argument("--ade-root", type=Path, default=default_ade_root())
+    parser.add_argument("--checkpoint", type=Path, default=HERE / "lookwhere_dinov2.pt")
+    parser.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--batch-size", type=int, default=16, help="Per replica")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=3e-5)
+    parser.add_argument("--epochs", type=int, default=3, help="Positive multiple of three")
+    parser.add_argument("--resume", type=Path, help="Resume an epoch boundary in a new output directory")
+    args = parser.parse_args(argv)
+    if args.epochs <= 0 or args.epochs % 3:
+        parser.error("Specify complete, equal thirds with --epochs 3, 6, ...")
+    if not 0 <= args.seed < 2**32:
+        parser.error("Seed must fit an unsigned 32-bit integer")
+    if args.workers < 0 or args.batch_size < 1 or not math.isfinite(args.lr) or args.lr <= 0:
+        parser.error("Need positive batch size and learning rate, and nonnegative workers")
+    return args
+
+
+def resolution_at(arm, epoch, epochs):
+    return 37 if arm == "fixed" else (6, 18, 37)[epoch // (epochs // 3)]
+
+
+@torch.no_grad()
+def validate(model, loader, ctx):
+    """Remove distributed padding by position, then verify each example occurs once."""
+    model.eval()
+    n = len(loader.dataset)
+    local = torch.zeros((2, n), dtype=torch.int32)
+    offset = 0
+    for images, labels, indices in loader:
+        if len(indices) < loader.batch_size:
+            padding = images[-1:].expand(loader.batch_size - len(indices), *images.shape[1:])
+            images = torch.cat((images, padding))
+        with amp_autocast(ctx.device):
+            logits, _ = model(images.to(ctx.device), 37)
+        predictions = logits.float().cpu()[:len(indices)]
+        if not torch.isfinite(predictions).all():
+            raise ValueError("Non-finite validation logits")
+        right = predictions.argmax(-1).eq(labels)
+        rows = (offset + torch.arange(len(indices))) * ctx.world_size + ctx.rank
+        valid = rows < n
+        if not torch.equal(indices[valid], rows[valid]):
+            raise ValueError("Expected unshuffled distributed validation order")
+        local[0, indices[valid]] = 1
+        local[1, indices[valid]] = right[valid].int()
+        offset += len(indices)
+    counts, hits = all_reduce_sum(local.to(ctx.device)).cpu()
+    if not torch.all(counts == 1):
+        raise ValueError("Incomplete or duplicated validation split")
+    return hits.tolist()
+
+
+def restore(path, config, model, optimizer, scaler, ctx):
+    if path is None:
+        return []
+    state = load_state_dict_cpu(path)
+    if state["config"] != config:
+        raise ValueError("Resume requires identical training data, initialization and schedule")
+    history = state["history"]
+    if not 0 < len(history) < config["epochs"] or len(state["rng"]) != ctx.world_size:
+        raise ValueError("Invalid epoch boundary or missing RNG state")
+    for name in PARTS:
+        getattr(model, name).load_state_dict(state["weights"][name])
+    optimizer.load_state_dict(state["optimizer"])
+    scaler.load_state_dict(state["scaler"])
+    restore_rng(ctx, state["rng"])
+    return history
+
+
+def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile):
+    net.train()
+    loader.sampler.set_epoch(epoch)
+    batch = loader.batch_size * ctx.world_size
+    synchronize(ctx.device)
+    start = time.perf_counter()
+    iterator = iter(loader)
+    totals = torch.zeros(3, device=ctx.device)
+    for i in range(len(loader)):
+        step = epoch * len(loader) + i
+        tracker.start_step()
+        with profile.step_context(len(tracker.step_indices), label="stage2_step"):
+            with profile.record_scope("stage2_input"):
+                images, labels = next(iterator)
+                images, labels = images.to(ctx.device), labels.to(ctx.device)
+            optimizer.zero_grad(set_to_none=True)
+            with profile.record_scope("stage2_forward"), amp_autocast(ctx.device):
+                logits, kl = net(images, resolution)
+                ce = F.cross_entropy(logits.float(), labels)
+                loss = ce + kl
+            with profile.record_scope("stage2_backward"):
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                if i == 0:
+                    unused = [name for name, p in net.named_parameters()
+                              if p.requires_grad and p.grad is None]
+                    if unused:
+                        raise RuntimeError(f"Missing Stage 2 gradients: {unused}")
+                norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            scores = torch.stack((ce.detach(), kl.detach(), norm.detach())).float()
+            totals += scores
+        report = i % 25 == 0 or i + 1 == len(loader)
+        perf = tracker.end_step(step, batch, force_sync=report)
+        if report:
+            ce_v, kl_v, norm_v = (all_reduce_sum(scores) / ctx.world_size).cpu().tolist()
+            if not all(math.isfinite(x) for x in (ce_v, kl_v, norm_v)):
+                raise ValueError(f"Non-finite training metrics at update {step + 1}")
+            if ctx.is_main:
+                print(f"update={step + 1} grid={resolution} ce={ce_v:.5f} kl={kl_v:.5f} norm={norm_v:.4f}",
+                      flush=True)
+                if is_wandb_active(run):
+                    run.log({"updates": step + 1, "train/grid": resolution, "train/ce": ce_v,
+                             "train/kl": kl_v, "train/grad_norm": norm_v, **perf})
+    averages = (all_reduce_sum(totals) / (len(loader) * ctx.world_size)).cpu().tolist()
+    if not all(math.isfinite(x) for x in averages):
+        raise ValueError("Non-finite epoch metrics")
+    seconds = time.perf_counter() - start
+    return dict(epoch=epoch + 1, resolution=resolution, train_seconds=seconds,
+                draws_per_second=batch * len(loader) / seconds, ce=averages[0],
+                kl=averages[1], grad_norm=averages[2])
+
+
+def fit(args, ctx, model, train, val, config, run, name):
+    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
+                                  lr=args.lr, weight_decay=config["weight_decay"])
+    scaler = make_grad_scaler(ctx.device)
+    net = model
+    if ctx.enabled:
+        ids = [ctx.local_rank] if ctx.device.type == "cuda" else None
+        net = DistributedDataParallel(model, device_ids=ids, broadcast_buffers=False)
+    history = restore(args.resume, config, model, optimizer, scaler, ctx)
+    first = len(history)
+    tracker = StepPerfTracker(device=ctx.device, warmup_steps=3, sync_every=25)
+    profile = XProfCapture(device=ctx.device, run_name=name, start_step=3,
+                           total_steps=(args.epochs - first) * len(train),
+                           enabled=None if ctx.is_main and len(train) > 3 else False)
+    with profile:
+        for epoch in range(first, args.epochs):
+            resolution = resolution_at(args.arm, epoch, args.epochs)
+            row = train_epoch(net, train, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile)
+            started = time.perf_counter()
+            val_hits = validate(model, val, ctx)
+            ade = evaluate_recall(model, ctx, args.ade_root, args.batch_size, args.workers, k=config["k"])
+            rng = capture_rng(ctx) if epoch + 1 < args.epochs else None
+            if ctx.is_main:
+                if not sum(ade["totals"]):
+                    raise ValueError("No eligible ADE validation components")
+                row.update(eval_seconds=time.perf_counter() - started,
+                           val_top1_pct=100 * sum(val_hits) / len(val_hits),
+                           ade_small_recall_pct=100 * sum(ade["hits"]) / sum(ade["totals"]),
+                           nms_small_recall_pct=100 * sum(ade["nms_hits"]) / sum(ade["totals"]))
+                history.append(row)
+                print(json.dumps(row, allow_nan=False), flush=True)
+                if is_wandb_active(run):
+                    run.log({f"epoch/{k}": v for k, v in row.items()})
+                weights = {part: getattr(model, part).state_dict() for part in PARTS}
+                if rng is not None:
+                    save_checkpoint_cpu(dict(config=config, history=history, weights=weights, rng=rng,
+                                             optimizer=optimizer.state_dict(), scaler=scaler.state_dict()),
+                                        args.output / "resume.pt")
+                else:
+                    save_checkpoint_cpu(weights, args.output / "weights.pt")
+            if ctx.enabled:
+                dist.barrier()
+
+    if not ctx.is_main:
+        return
+    seconds = sum(r["train_seconds"] for r in history)
+    final = {
+        "final/val_top1_pct": row["val_top1_pct"],
+        "final/ade_small_recall_pct": row["ade_small_recall_pct"],
+        "final/nms_small_recall_pct": row["nms_small_recall_pct"],
+        "final/train_seconds": seconds,
+        "final/draws_per_second": args.epochs * config["draws_per_epoch"] / seconds,
+    }
+    weights_path = args.output / "weights.pt"
+    metrics = dict(config=config, history=history, val_hits=val_hits, ade=ade, final=final,
+                   checkpoint_sha256=fingerprint(weights_path), first_epoch=first,
+                   wandb_url=run.url if is_wandb_active(run) else None)
+    path = args.output / "metrics.json"
+    path.write_text(json.dumps(metrics, allow_nan=False, indent=2) + "\n")
+    print(f"Saved {path} {final}", flush=True)
+    profile.log_to_wandb(run, perf_tracker=tracker, title=name, extra_metrics=final)
+    if is_wandb_active(run):
+        run.summary.update(final)
+        run.save(str(path), base_path=str(args.output), policy="now")
+        log_checkpoint_artifact(run, weights_path, artifact_prefix="stage2",
+                                metadata={"sha256": metrics["checkpoint_sha256"], "arm": args.arm})
+
+
+def train_stage2(args, ctx):
+    if ctx.is_main:
+        args.output.mkdir(parents=True, exist_ok=False)
+    if ctx.enabled:
+        dist.barrier()
+    seed_all(args.seed, ctx.device)
+    train, val, info = make_loaders(args.root, rank=ctx.rank, world_size=ctx.world_size,
+                                    batch_size=args.batch_size, workers=args.workers, seed=args.seed,
+                                    pin_memory=ctx.device.type == "cuda")
+    config = dict(**info, arm=args.arm, seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
+                  world_size=ctx.world_size, k=72, lr=args.lr, weight_decay=0.01, map_weight=1.0,
+                  workers=args.workers, device=ctx.device.type, grid=37, nms_distance=2, foveas=4,
+                  steps_per_epoch=len(train), draws_per_epoch=len(train) * args.batch_size * ctx.world_size,
+                  checkpoint_sha256=fingerprint(args.checkpoint), head_sha256=fingerprint(args.head))
+    name = f"stage2-{args.arm}-seed{args.seed}"
+    with init_wandb_run(name=name, job_type="stage2", device=ctx.device, config=config,
+                        tags=["imagenette", "curriculum", args.arm], enabled=ctx.is_main) as run:
+        model = Stage2Model(args.checkpoint, args.head, ctx.device, len(info["classes"]), k=config["k"])
+        fit(args, ctx, model, train, val, config, run, name)
+
+
+def main():
+    args = parse_args()
+    ctx = init_distributed()
+    try:
+        train_stage2(args, ctx)
+        finish_distributed_run(ctx)
+    except BaseException:
+        cleanup_distributed()
+        raise
+    if ctx.backend != "tpu_dist":
+        cleanup_distributed()
+
+
+if __name__ == "__main__":
+    main()

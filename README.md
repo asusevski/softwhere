@@ -916,6 +916,70 @@ C versus the fixed grid. Use 20,000 whole-query-image bootstrap draws,
 98.75% intervals and a ±0.5 percentage point margin for this exploratory
 family. Reusing the same split and seed limits generalization.
 
+## Stage 2 curriculum pilot
+
+Does pooling the selector logits early help classification or coverage of small
+regions? Experiment 3 compares a fixed 37×37 grid with 6→18→37. Jointly train
+the four-map v10 head, ViT-B/14 extractor and a ten-class linear classifier.
+The frozen LookWhere selector supplies patch features, prefix tokens and the
+teacher distribution for unit-weight map KL alongside cross-entropy.
+
+Use the same initialization and shuffled draws in both runs. Each phase lasts
+one epoch by default. Resize convolutional logits to 37×37 before pooling.
+Restore the coarse logits to that grid before softplus. The tensors passed to
+the extractor always contain 72 selected patches. Distance-2 NMS runs on CPU.
+The gate passes the selected embeddings unchanged and supplies a surrogate
+gradient to the head during backpropagation.
+
+On the prepared four-chip host use the existing backbone and original v10
+checkpoint from the transfer experiment, `Open-TokenLearner/data/imagenette2-320`
+with both splits, and the ADE20K validation images and masks. Pick a new run
+directory. Set W&B credentials in the ignored `.env`.
+
+```bash
+set -e
+uv sync --frozen --extra tpu
+export SOFTWHERE_BACKEND=tpu OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+export WANDB_GROUP=stage2-pilot SOFTWHERE_XPROF=1 SOFTWHERE_XPROF_STEPS=5
+root=personal/stage2-pilot
+mkdir "$root"
+for arm in fixed progressive; do
+  ./tpu/run_tpu_dist.sh lookwhere/stage2_train.py --arm "$arm" \
+    --epochs 3 --batch-size 16 --workers 4 --seed 42 --lr 3e-5 \
+    --output "$root/$arm"
+done
+uv run --no-sync python lookwhere/stage2_stats.py \
+  "$root/fixed/metrics.json" "$root/progressive/metrics.json" > "$root/comparison.json"
+```
+
+On CPU or a single GPU use the matching uv extra and backend. Replace the
+distributed launcher with `uv run --no-sync python` and adjust the per-device
+batch to fit. Compare runs with the same settings and replica count.
+
+- One epoch covers 9,469 Imagenette training images. With four replicas at
+  batch 16, padding repeats three draws to reach 148 complete updates.
+  Both splits use the deterministic 518 px transfer crop. AdamW uses constant
+  learning rate, weight decay 0.01 and gradient clipping at norm 1.
+- Evaluate at resolution 37 after each epoch. Count each of 3,925 validation
+  images once. Also evaluate all 2,000 ADE20K validation masks. Count a hit
+  when at least one selected patch lands in a non-void, four-connected
+  same-class component of 3–25 patches. Require at least three qualifying
+  components per image. Report pooled recall and a matched LookWhere NMS control.
+- Compare final top-1 and component recall using paired whole-image bootstrap
+  intervals with Bonferroni adjustment across these two endpoints. Intermediate
+  scores describe convergence. One seed measures no training variance. These
+  are small-scale diagnostics. ImageNet-1K training, instance localization
+  and dense segmentation remain separate benchmarks.
+- `final/train_seconds` includes data loading, compilation and profiling during
+  training. It excludes validation, checkpoint writes and artifact upload.
+  `final/draws_per_second` includes padding. XProf samples rank zero in the
+  first phase. Per-step latency includes input and host selection.
+- Each arm saves `metrics.json` and `weights.pt` for the three learned modules.
+  After each nonfinal epoch it atomically updates `resume.pt` on shared storage.
+  For recovery repeat that arm with identical settings, a **fresh** output
+  directory and `--resume <previous-output>/resume.pt`. Only the resumed
+  segment gets a new profile. The metrics retain previous epoch measurements.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:
