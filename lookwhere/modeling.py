@@ -63,7 +63,8 @@ class Extractor(nn.Module):
         self.grid_size = img_size // patch_size
         self.to(device)
 
-    def forward(self, x, selector_prefix_tokens, keep_patch_indices, return_only_cls=False, keep_gate=None):
+    def forward(self, x, selector_prefix_tokens, keep_patch_indices, return_only_cls=False,
+                keep_gate=None, *, return_sparse=False):
         x = self.model.patch_embed(x)  # (bs, num_patches, dim)
         x = x + self.model.pos_embed  # (bs, num_patches, dim)
 
@@ -91,6 +92,8 @@ class Extractor(nn.Module):
             return x[:, 0, :]
         
         x_patches = x[:, num_prefix:, :]  # (bs, num_patches, dim)
+        if return_sparse:
+            return x_patches
         return upsample_grid_nn(
             all_keep_ids=keep_patch_indices,
             all_keep_values=x_patches,
@@ -246,7 +249,7 @@ class Selector(nn.Module):
 
         self.to(device)
     
-    def forward(self, x):
+    def forward(self, x, *, fp32_resize=False):
         # x is shape (bs, C, high_res_H, high_res_W)
         x = F.interpolate(x, size=(self.img_size, self.img_size), mode='bilinear', align_corners=False)
         x = self.model.patch_embed(x)  # (bs, num_patches, dim)
@@ -287,6 +290,9 @@ class Selector(nn.Module):
             # TokenLearner head returns the aggregated importance map already at
             # (bs, 1, input_grid_size, input_grid_size); skip the (i j) rearrange.
             selector_map = self.head(patch_tokens)
+        if fp32_resize:
+            # Match the foveal map resize without changing backbone or head precision.
+            selector_map = selector_map.float()
         selector_map = F.interpolate(selector_map, size=(self.target_grid_size, self.target_grid_size), mode='bilinear', align_corners=False)
         selector_map = rearrange(selector_map, "b 1 h w -> b (h w)")
         
