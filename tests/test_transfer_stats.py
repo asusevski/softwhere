@@ -7,6 +7,34 @@ import torch
 import transfer_stats as stats
 
 
+def test_paired_miou_recomputes_unions_after_image_resampling():
+    targets = torch.tensor([[0, 1], [0, -1], [-1, -1], [1, 0]])
+    ref, candidate = torch.tensor([0, 2, 0, 0, 0]), torch.tensor([0, 1, 1, 1, 0])
+    before, after = (targets.clone() for _ in range(2))
+    before[targets != -1], after[targets != -1] = ref, candidate
+
+    def score(truth, pred):
+        classes = (set(truth.flatten().tolist()) | set(pred.flatten().tolist())) - {-1}
+        return 100 * np.mean([((truth == c) & (pred == c)).sum().item() /
+                              ((truth == c) | (pred == c)).sum().item() for c in classes])
+
+    gains = []
+    rng = torch.Generator().manual_seed(42)
+    while len(gains) < 100:
+        rows = torch.randint(4, (4,), generator=rng)
+        if (targets[rows] != -1).any():
+            gains.append(score(targets[rows], after[rows]) - score(targets[rows], before[rows]))
+    got = stats.paired_miou(ref, candidate, targets, draws=100)
+    assert got["gain_pp"] == pytest.approx(score(targets, after) - score(targets, before))
+    assert [got["ci_low_pp"], got["ci_high_pp"]] == pytest.approx(np.quantile(gains, [.025, .975]))
+    assert set(stats.paired_miou(ref, ref, targets).values()) == {0.}
+    for bad in (ref[:-1], ref - 1, ref + 150, ref.float()):
+        with pytest.raises(ValueError):
+            stats.paired_miou(ref, bad, targets)
+    with pytest.raises(ValueError):
+        stats.paired_miou(ref, candidate, torch.full_like(targets, -1))
+
+
 def counts(correct, queries):
     return {key: torch.tensor(values, dtype=torch.long)
             for key, values in (("correct", correct), ("queries", queries))}

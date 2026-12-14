@@ -22,7 +22,7 @@ def _counts(scores: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
 
 
 def paired_gain(
-    reference: dict[str, Tensor], candidate: dict[str, Tensor], seed: int = 42,
+    reference: dict[str, Tensor], candidate: dict[str, Tensor], seed: int = 42, *, draws: int | None = None,
 ) -> dict[str, float]:
     """Estimate candidate minus reference accuracy in percentage points.
 
@@ -46,12 +46,15 @@ def paired_gain(
     weights = queries.double()
     gain = 100.0 * delta.sum() / weights.sum()
     rng = torch.Generator(device="cpu").manual_seed(seed)
-    draws = torch.empty(BOOTSTRAP_DRAWS, dtype=torch.float64, device="cpu")
+    samples = BOOTSTRAP_DRAWS if draws is None else draws
+    if type(samples) is not int or samples < 1:
+        raise ValueError("draws must be a positive integer")
+    draws = torch.empty(samples, dtype=torch.float64, device="cpu")
     n = len(queries)
     chunk = max(1, _INDEX_BUDGET // n)
     filled = 0
-    while filled < BOOTSTRAP_DRAWS:
-        size = min(chunk, BOOTSTRAP_DRAWS - filled)
+    while filled < samples:
+        size = min(chunk, samples - filled)
         indices = torch.randint(n, (size, n), generator=rng, device="cpu")
         denominator = weights[indices].sum(dim=1)
         numerator = delta[indices].sum(dim=1)
@@ -62,3 +65,60 @@ def paired_gain(
 
     low, high = draws.quantile(draws.new_tensor([0.025, 0.975])).tolist()
     return {"gain_pp": gain.item(), "ci_low_pp": low, "ci_high_pp": high}
+
+
+def paired_miou(reference: Tensor, candidate: Tensor, targets: Tensor, *, seed=42, draws=20_000):
+    """Resample images, then compute pooled mIoU with each draw's nonempty unions.
+
+    Targets retain the image and patch axes and use -1 for void. Predictions
+    are flat, in valid query order. Only intersections and unions are needed,
+    so memory scales with images times classes, not classes squared.
+    """
+    if type(draws) is not int or draws < 1:
+        raise ValueError("draws must be a positive integer")
+    if any(x.device.type != "cpu" or x.dtype != torch.long for x in (reference, candidate, targets)):
+        raise ValueError("Expected CPU long labels")
+    valid = targets != -1
+    if targets.ndim != 2 or not valid.any() or targets.min() < -1 or targets.max() >= 150:
+        raise ValueError("Expected sampled ADE labels with valid queries")
+    truth = targets[valid]
+    n = len(targets)
+    offsets = torch.where(valid)[0] * 150
+
+    def counts(labels):
+        return torch.bincount(offsets + labels, minlength=n * 150).view(n, 150)
+
+    target_counts = counts(truth)
+    def components(prediction):
+        if (prediction.shape != truth.shape or prediction.min() < 0 or prediction.max() >= 150):
+            raise ValueError("Expected one class in 0..149 per valid query")
+        correct = prediction == truth
+        overlap = torch.bincount((offsets + truth)[correct], minlength=n * 150).view(n, 150)
+        return overlap, target_counts + counts(prediction) - overlap
+
+    table = torch.cat((*components(reference), *components(candidate)), dim=1).double()
+
+    def difference(totals):
+        a, b, c, d = totals.chunk(4, dim=1)
+        def score(intersection, union):
+            return (intersection / union.clamp_min(1)).sum(1) / (union > 0).sum(1)
+        return 100 * (score(c, d) - score(a, b))
+
+    point = difference(table.sum(0, keepdim=True)).item()
+    if torch.equal(reference, candidate):
+        return dict(gain_pp=point, ci_low_pp=0., ci_high_pp=0.)
+    rng = torch.Generator(device="cpu").manual_seed(seed)
+    samples = torch.empty(draws, dtype=torch.float64)
+    filled = 0
+    while filled < draws:
+        size = min(max(1, _INDEX_BUDGET // n), draws - filled)
+        indices = torch.randint(n, (size, n), generator=rng)
+        weights = table.new_zeros(size, n)
+        weights.scatter_add_(1, indices, torch.ones_like(weights))
+        delta = difference(weights @ table)
+        # A draw containing only all-void images has no defined pooled IoU.
+        values = delta[torch.isfinite(delta)]
+        samples[filled:filled + len(values)] = values
+        filled += len(values)
+    low, high = samples.quantile(samples.new_tensor([.025, .975])).tolist()
+    return dict(gain_pp=point, ci_low_pp=low, ci_high_pp=high)

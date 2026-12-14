@@ -55,6 +55,10 @@ def parse_args(argv=None):
     scoring.add_argument("--native-knn", action="store_true", help="Run neighbor search on the model device")
     scoring.add_argument("--compare-knn", action="store_true",
                          help="Compare CPU and device scoring on one Stage 2 head and three controls")
+    parser.add_argument("--deterministic-knn", action="store_true",
+                        help="Rank cosine ties by ascending original bank ID on both CPU and device")
+    parser.add_argument("--query-chunk-size", type=int)
+    parser.add_argument("--bank-chunk-size", type=int)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, help="Smoke test only, images per split")
     args = parser.parse_args(argv)
@@ -76,6 +80,12 @@ def parse_args(argv=None):
         parser.error("--distances requires --stage2-source")
     if args.compile and not args.native_nms:
         parser.error("--compile requires --native-nms")
+    if any(v is not None and v <= 0 for v in (args.query_chunk_size, args.bank_chunk_size)):
+        parser.error("kNN tile sizes must be positive")
+    if (args.query_chunk_size or args.bank_chunk_size) and not args.deterministic_knn:
+        parser.error("Custom tile sizes require --deterministic-knn")
+    if args.deterministic_knn and not (args.native_knn or args.compare_knn):
+        parser.error("--deterministic-knn requires --native-knn or --compare-knn")
     if args.native_nms and not args.stage2_source:
         parser.error("--native-nms requires --stage2-source")
     if args.compare_knn and (len(args.stage2_source or {}) != 1 or args.distances != [2]
@@ -140,14 +150,17 @@ def evaluate(shards, config, *, per_image=None, score_device=None):
         methods.extend(("baseline", "regularized"))
     if "stage2" in config:
         methods = config["methods"]
+    search = {} if score_device is None else {"device": score_device}
+    if config.get("deterministic_knn"):
+        search.update(deterministic=True, query_chunk_size=config["query_chunk_size"],
+                      bank_chunk_size=config["bank_chunk_size"])
     for k in config["budgets"]:
         counts = {method: {} for method in methods}
         for method in methods:
             key = f"{method}_k{k}"
             features = combine(key)
             results[key] = score_transfer(config["task"], features, labels, config["train_count"],
-                                          per_image=counts[method],
-                                          **({"device": score_device} if score_device is not None else {}))
+                                          per_image=counts[method], **search)
             del features
             if per_image is not None:
                 per_image[key] = {field: values.tolist() for field, values in counts[method].items()}
@@ -254,6 +267,13 @@ def run_eval(args, ctx):
 
         config.update(compare_knn=True, device=ctx.device.type, order=list(knn_benchmark.ORDER),
                       query_chunk_size=knn_benchmark.QUERY_CHUNK, bank_chunk_size=knn_benchmark.BANK_CHUNK)
+    if getattr(args, "deterministic_knn", False):
+        from native_knn import NATIVE_BANK_CHUNK_SIZE, NATIVE_QUERY_CHUNK_SIZE
+        config.update(deterministic_knn=True, neighbor_ties="lowest global bank ID",
+                      query_chunk_size=args.query_chunk_size or NATIVE_QUERY_CHUNK_SIZE,
+                      bank_chunk_size=args.bank_chunk_size or NATIVE_BANK_CHUNK_SIZE)
+        if compare:
+            config["bootstrap_draws"] = 20_000
     if getattr(args, "stage2_source", None):
         from stage2_transfer import Stage2Transfer, methods
 
