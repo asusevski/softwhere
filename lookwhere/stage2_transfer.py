@@ -10,7 +10,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from modeling import LookWhereDownstream, TokenLearnerSelectorHead
-from patch_selection import select_per_map_nms_batched
+from patch_selection import select_per_map_nms_batched, select_per_map_nms_native
 from softwhere_experiment_utils import DEFAULT_HIGH_RES
 from swap_features import _centers
 from transfer_features import _GRID
@@ -90,11 +90,12 @@ class Stage2Transfer(nn.Module):
     """Use one original MLP selector backbone, prefix and extractor for every policy."""
 
     def __init__(self, checkpoint: Path, sources: dict[str, Path], device: torch.device,
-                 distances: tuple[int, ...]):
+                 distances: tuple[int, ...], *, native_nms=False):
         super().__init__()
         if not sources:
             raise ValueError("Expected at least one Stage 2 source")
         self.labels = tuple(sources)
+        self.native_nms = native_nms
         self.distances = tuple(distances)
         self.methods = methods(self.labels, self.distances)
         digest = _sha256(checkpoint)
@@ -141,34 +142,44 @@ class Stage2Transfer(nn.Module):
                 for m, s in zip(maps, widths, strict=True)
             ):
                 raise ValueError("Expected FP32 selector prefix and 37x37 maps")
-            host = torch.cat(maps, dim=1).cpu()
-            if not torch.isfinite(host).all():
-                raise ValueError("Nonfinite transfer selection scores")
-            teacher, *students = host.split(widths, dim=1)
-            order = teacher[:, 0].argsort(dim=-1, descending=True, stable=True)
+            if self.native_nms:
+                select = select_per_map_nms_native
+                teacher, *students = maps
+                finite = torch.isfinite(torch.cat(maps, dim=1)).all()
+            else:
+                select = select_per_map_nms_batched
+                host = torch.cat(maps, dim=1).cpu()
+                if not torch.isfinite(host).all():
+                    raise ValueError("Nonfinite transfer selection scores")
+                teacher, *students = host.split(widths, dim=1)
+                order = teacher[:, 0].argsort(dim=-1, descending=True, stable=True)
 
         queries = positions.clamp_min(0)
         result = {}
         for k, grid in grids.items():
             policies = {
-                "lookwhere": order[:, :k].contiguous(),
-                "lookwhere_nms": select_per_map_nms_batched(teacher, k, _GRID, min_dist=2),
+                "lookwhere": (select(teacher, k, _GRID, min_dist=1) if self.native_nms
+                              else order[:, :k].contiguous()),
+                "lookwhere_nms": select(teacher, k, _GRID, min_dist=2),
                 "grid": grid.repeat(batch, 1),
             }
             if 3 in self.distances:
-                policies["lookwhere_d3"] = select_per_map_nms_batched(teacher, k, _GRID, min_dist=3)
+                policies["lookwhere_d3"] = select(teacher, k, _GRID, min_dist=3)
             for label, scores in zip(self.labels, students, strict=True):
                 for d in self.distances:
-                    policies[f"{label}_d{d}"] = select_per_map_nms_batched(scores, k, _GRID, min_dist=d)
+                    policies[f"{label}_d{d}"] = select(scores, k, _GRID, min_dist=d)
             for name in self.methods:
                 ids = policies[name]
                 indices = ids.to(images.device)
                 if queries.shape[1]:
                     sparse = self.model.extractor(images, prefix, indices, return_sparse=True)
-                    values = upsample_grid_nn(ids, sparse.float().cpu(), _GRID,
+                    values = upsample_grid_nn(ids.cpu(), sparse.float().cpu(), _GRID,
                                               query_ids=queries, canonical_ties=True)
                 else:
                     cls = self.model.extractor(images, prefix, indices, return_only_cls=True)
                     values = cls.float().cpu()
                 result[f"{name}_k{k}"] = values
+        # Delay the scalar check until features have already returned to the host.
+        if self.native_nms and not finite.cpu():
+            raise ValueError("Nonfinite transfer selection scores")
         return result

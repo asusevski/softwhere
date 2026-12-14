@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from device_utils import amp_autocast
-from patch_selection import select_per_map_nms_batched
+from patch_selection import select_per_map_nms_batched, select_per_map_nms_native
 from stage2_model import _GRID, _keep_gate
 
 
@@ -33,22 +33,34 @@ def paired_forward(model, images, *, classify, scope=None):
                 any(m.shape != (batch, 4, _GRID**2) or m.dtype != torch.float32 for m in maps)):
             raise ValueError("Expected one FP32 teacher map and four FP32 student maps per grid")
 
-        # Transfer ranking maps once. Check every channel before taking maxima.
-        host = torch.cat((mlp[:, None], *maps), dim=1).cpu()
-        if not torch.isfinite(host).all():
-            raise ValueError("Nonfinite Stage 2 selection scores")
-        result = {"nms": select_per_map_nms_batched(host[:, :1], model.k, _GRID, min_dist=2)}
+        native = getattr(model, "native_nms", False)
+        with scope("transport_nms"):
+            groups = (mlp[:, None], *maps)
+            if native:
+                # Check every channel before taking maxima, including hidden nonfinite scores.
+                valid = torch.stack([torch.isfinite(group).all() for group in groups]).all()
+                select = select_per_map_nms_native
+            else:
+                host = torch.cat(groups, dim=1).cpu()
+                valid = torch.isfinite(host).all()
+                groups = host.split((1, 4, 4), dim=1)
+                select = select_per_map_nms_batched
+            picks = [select(group, model.k, _GRID, min_dist=2) for group in groups]
+            # Keep the original device IDs for extraction. Only the IDs and
+            # one validity bit need to leave the device on the native path.
+            result = {key: ids.cpu() for key, ids in zip(("nms", "ids18", "ids37"), picks, strict=True)}
+            if not valid:
+                raise ValueError("Nonfinite Stage 2 selection scores")
+
         target = F.softmax(mlp, dim=-1)
-        for r, student, ranks in zip((18, 37), maps, host[:, 1:].split(4, dim=1), strict=True):
-            ids = select_per_map_nms_batched(ranks, model.k, _GRID, min_dist=2)
+        for r, student, ids in zip((18, 37), maps, picks[1:], strict=True):
             scores = student.amax(dim=1)
             kl = F.kl_div(F.log_softmax(scores, dim=-1), target, reduction="none").sum(-1).cpu()
             if not torch.isfinite(kl).all():
                 raise ValueError(f"Nonfinite KL at resolution {r}")
-            result[f"ids{r}"] = ids
             result[f"kl{r}"] = kl
             if classify:
-                indices = ids.to(images.device)
+                indices = ids if native else ids.to(images.device)
                 gate = _keep_gate(scores, indices)
                 with scope(f"transport_extractor{r}"), amp_autocast(images.device):
                     cls = model.extractor(

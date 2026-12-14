@@ -34,16 +34,12 @@ def _check_labels(*labels, device, num_classes):
         raise TypeError("labels must be integers")
 
 
-def _topk(query, bank, k, bank_chunk_size, bank_labels=None, ignore_index=None):
-    """Merge block winners, keeping at most k candidates per query between blocks."""
-    query = F.normalize(query, dim=1)
+def _block_topk(query, blocks, k):
+    """Search normalized blocks, keeping at most k winners between blocks."""
     best = best_indices = None
-    for start in range(0, len(bank), bank_chunk_size):
-        block = bank[start:start + bank_chunk_size].to(query.dtype)
-        with torch.autocast(query.device.type, enabled=False):
-            similarity = query @ F.normalize(block, dim=1).T
-        if ignore_index is not None:
-            ignored = bank_labels[start:start + len(block)].long() == ignore_index
+    for start, block, ignored in blocks:
+        similarity = query @ block.T
+        if ignored is not None:
             similarity.masked_fill_(ignored, -torch.inf)
         values, indices = similarity.topk(min(k, len(block)), dim=1)
         del similarity
@@ -55,6 +51,18 @@ def _topk(query, bank, k, bank_chunk_size, bank_labels=None, ignore_index=None):
             indices = indices.gather(1, positions)
         best, best_indices = values, indices
     return best, best_indices
+
+
+def _topk(query, bank, k, bank_chunk_size, bank_labels=None, ignore_index=None):
+    def blocks():
+        for start in range(0, len(bank), bank_chunk_size):
+            block = bank[start:start + bank_chunk_size].to(query.dtype)
+            ignored = None if ignore_index is None else bank_labels[start:start + len(block)].long() == ignore_index
+            yield start, F.normalize(block, dim=1), ignored
+
+    query = F.normalize(query, dim=1)
+    with torch.autocast(query.device.type, enabled=False):
+        return _block_topk(query, blocks(), k)
 
 
 @torch.no_grad()

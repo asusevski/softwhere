@@ -9,7 +9,7 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
 from device_utils import all_reduce_sum
-from patch_selection import select_per_map_nms_batched
+from patch_selection import select_per_map_nms_batched, select_per_map_nms_native
 from softwhere_experiment_utils import DEFAULT_HIGH_RES, PATCH_SIZE, connected_components, image_transform
 from transfer_data import _patch_modes
 
@@ -98,6 +98,18 @@ def _selections(model, images, k, *, diagnostics=False):
     if (maps.dtype != torch.float32 or mlp.dtype != torch.float32
             or maps.shape != (len(images), width, _GRID**2) or mlp.shape != (len(images), _GRID**2)):
         raise ValueError(f"Expected {width} FP32 foveal maps and one FP32 LookWhere map per image")
+    if getattr(model, "native_nms", False):
+        valid = torch.isfinite(maps).all((1, 2)) & torch.isfinite(mlp).all(1)
+        student = select_per_map_nms_native(maps, k, _GRID, min_dist=2)
+        control = select_per_map_nms_native(mlp[:, None], k, _GRID, min_dist=2)
+        # Merge validity with the IDs already needed by the host component scorer.
+        rows = torch.cat((student, control, valid[:, None].long()), dim=1).cpu()
+        if not rows[:, -1].all():
+            raise ValueError("Nonfinite ADE selection scores")
+        picks = [rows[:, :k].tolist(), rows[:, k:2*k].tolist()]
+        if diagnostics:
+            picks.append(_map_diagnostics(maps.cpu(), k))
+        return picks
     scores = torch.cat((maps, mlp[:, None]), dim=1).cpu()
     if not torch.isfinite(scores).all():
         raise ValueError("Nonfinite ADE selection scores")
