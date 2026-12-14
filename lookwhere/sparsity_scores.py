@@ -13,12 +13,15 @@ from transfer_scores import score_transfer
 
 SPARSITY_SOURCES = ("f42", "b42", "b43", "f43")
 COVERAGE_SOURCES = ("f42", "c42", "c43", "f43")
+TASK_GRADIENT_SOURCES = ("f42", "t42", "t43", "f43")
 QUOTA_SOURCES = COVERAGE_SOURCES + ("q42", "s42", "s43", "q43")
 
 
-def study_sources(*, coverage=False, quota=False):
-    if coverage and quota:
+def study_sources(*, coverage=False, quota=False, task_gradient=False):
+    if sum((coverage, quota, task_gradient)) > 1:
         raise ValueError("Choose a single transfer study")
+    if task_gradient:
+        return TASK_GRADIENT_SOURCES
     if quota:
         return QUOTA_SOURCES
     return COVERAGE_SOURCES if coverage else SPARSITY_SOURCES
@@ -30,9 +33,9 @@ def validate_split(task, images, train_count):
         raise ValueError(f"Incomplete sparsity split for {task}: {images} images including {train_count} train")
 
 
-def validate_sources(sources, *, coverage=False, quota=False):
+def validate_sources(sources, *, coverage=False, quota=False, task_gradient=False):
     """Keep coverage-trained heads and changes of transport out of control arms."""
-    expected = study_sources(coverage=coverage, quota=quota)
+    expected = study_sources(coverage=coverage, quota=quota, task_gradient=task_gradient)
     if set(sources) != set(expected):
         raise ValueError(f"Expected Stage 2 sources: {expected}")
     for name, provenance in sources.items():
@@ -40,6 +43,7 @@ def validate_sources(sources, *, coverage=False, quota=False):
         weight = 0.1 if name.startswith("c") or assignment else 0.0
         if (provenance["arm"] != "fixed" or provenance["seed"] != int(name[1:])
                 or provenance["foveas"] != 4 or provenance["nms_distance"] != 2
+                or provenance.get("stop_task_gradient", False) is not name.startswith("t")
                 or provenance["map_weight"] != 1
                 or provenance.get("coverage_assignment") != assignment
                 or provenance.get("coverage_weight", 0) != weight

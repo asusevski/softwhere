@@ -114,6 +114,7 @@ class Stage2Model(nn.Module):
         self.k = k
         self.foveas = foveas
         self.fresh_head = fresh_head
+        self.stop_task_gradient = False
         self.native_nms = native_nms
         self.compile_nms = compile_nms
         self.compiled_nms = CompiledNMS()
@@ -173,7 +174,7 @@ class Stage2Model(nn.Module):
                 F.log_softmax(scores, dim=-1), F.softmax(teacher["selector_map"], dim=-1),
                 reduction="batchmean",
             )
-            # Only the discrete selection detaches. Keep the gate on device.
+            # The discrete selection always detaches. Map KL stays differentiable.
             if self.native_nms:
                 valid = torch.isfinite(maps).all() & torch.isfinite(teacher["selector_map"]).all()
                 select = native_selector(self)
@@ -199,6 +200,10 @@ class Stage2Model(nn.Module):
                     raise ValueError("Nonfinite Stage 2 selection scores")
                 ids = select_per_map_nms_batched(cpu_maps, self.k, _GRID, min_dist=2).to(images.device)
             gate = _keep_gate(scores, ids)
+            if self.training and self.stop_task_gradient:
+                # Cut only the CE path into the head. Keep the identical forward
+                # multiplier and the extractor's gradients through its embeddings.
+                gate = gate.detach()
         cls = self.extractor(
             images, teacher["prefix_tokens"], ids, return_only_cls=True, keep_gate=gate,
         )
