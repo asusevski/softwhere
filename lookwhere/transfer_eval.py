@@ -26,21 +26,28 @@ from wandb_xprof import (
 HERE = Path(__file__).resolve().parent
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", choices=("hr", "ade"), required=True)
     parser.add_argument("--output", type=Path, required=True, help="New directory shared by all ranks")
     parser.add_argument("--checkpoint", type=Path, default=HERE / "lookwhere_dinov2.pt")
     parser.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
+    parser.add_argument("--baseline", type=Path, help="Continued v10 head without coverage penalty")
+    parser.add_argument("--regularized", type=Path, help="Matched v10 head with coverage penalty")
     parser.add_argument("--ade-root", type=Path, default=default_ade_root())
     parser.add_argument("--budgets", nargs="+", type=int, default=[16, 72, 128])
     parser.add_argument("--spacing-control", action="store_true",
                         help="Also score LookWhere with the same distance-2 suppression as SoftWhere")
     parser.add_argument("--batch-size", type=int, default=16, help="Per chip")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--score-threads", type=int, help="CPU threads per rank during kNN scoring")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, help="Smoke test only, images per split")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if (args.baseline or args.regularized) and not (args.baseline and args.regularized and args.spacing_control):
+        parser.error("Joint transfer requires --baseline, --regularized and --spacing-control")
+    if args.score_threads is not None and args.score_threads < 1:
+        parser.error("--score-threads must be positive")
     if args.workers < 0 or args.batch_size < 1 or (args.limit is not None and args.limit < 4):
         parser.error("Need nonnegative workers, positive batch size and limit >= 4")
     if len(set(args.budgets)) != len(args.budgets) or not all(5 <= k <= 37**2 for k in args.budgets):
@@ -80,7 +87,7 @@ def extract(model, loader, budgets, device, tracker, profile):
     return {name: torch.cat(parts) for name, parts in chunks.items()}
 
 
-def evaluate(shards, config):
+def evaluate(shards, config, *, per_image=None):
     """Score a single global bank, dropping padded images before any neighbor search."""
     def combine(name):
         return torch.cat([part[name] for part in shards])[:config["images"]]
@@ -90,6 +97,10 @@ def evaluate(shards, config):
     methods = ["lookwhere", "softwhere"]
     if config["spacing_control"]:
         methods.insert(1, "lookwhere_nms")
+    if config.get("baseline") or config.get("regularized"):
+        if not (config.get("baseline") and config.get("regularized") and config["spacing_control"]):
+            raise ValueError("Joint transfer requires both heads and the spacing control")
+        methods.extend(("baseline", "regularized"))
     for k in config["budgets"]:
         counts = {method: {} for method in methods}
         for method in methods:
@@ -98,13 +109,45 @@ def evaluate(shards, config):
             results[key] = score_transfer(config["task"], features, labels, config["train_count"],
                                           per_image=counts[method])
             del features
+            if per_image is not None:
+                per_image[key] = {field: values.tolist() for field, values in counts[method].items()}
             if method != "lookwhere":
                 results[key].update(paired_gain(counts["lookwhere"], counts[method], seed=config["seed"]))
-            if method == "softwhere" and config["spacing_control"]:
+            if method not in ("lookwhere", "lookwhere_nms") and config["spacing_control"]:
                 controlled = paired_gain(counts["lookwhere_nms"], counts[method], seed=config["seed"])
                 results[key].update({f"vs_nms_{stat}": value for stat, value in controlled.items()})
             print(key, results[key], flush=True)
     return results
+
+
+def score_budgets(paths, features, config, ctx):
+    """Distribute budgets, never the neighbor bank. Only rank zero merges counts."""
+    counts = {}
+    if not ctx.enabled:
+        return evaluate([features], config, per_image=counts), counts
+
+    outputs = [path.with_suffix(".json") for path in paths]
+    assigned = config["budgets"][ctx.rank::ctx.world_size]
+    scores = {}
+    if assigned:
+        shards = [torch.load(p, weights_only=True, map_location="cpu", mmap=True) for p in paths]
+        scores = evaluate(shards, dict(config, budgets=assigned), per_image=counts)
+        del shards
+    outputs[ctx.rank].write_text(json.dumps([scores, counts], allow_nan=False))
+    dist.barrier()
+    if not ctx.is_main:
+        return None, None
+    results, rows = {}, {}
+    for rank, path in enumerate(outputs):
+        part, images = json.loads(path.read_text())
+        budgets = config["budgets"][rank::ctx.world_size]
+        if (part.keys() != images.keys() or results.keys() & part.keys()
+                or any(f"lookwhere_k{k}" not in part for k in budgets)):
+            raise ValueError("Inconsistent or duplicate transfer scores")
+        results.update(part)
+        rows.update(images)
+        path.unlink()
+    return results, rows
 
 
 def run_eval(args, ctx):
@@ -131,28 +174,42 @@ def run_eval(args, ctx):
     }
     if args.task == "hr":
         config["dataset_revision"] = IMAGENET_REVISION
+    extra = {}
+    if getattr(args, "baseline", None):
+        extra = dict(baseline=args.baseline, regularized=args.regularized)
+        config.update({key: path.name for key, path in extra.items()})
+    config["score_threads"] = getattr(args, "score_threads", None) or torch.get_num_threads()
     if ctx.is_main:
         config.update(checkpoint_sha256=fingerprint(args.checkpoint), head_sha256=fingerprint(args.head))
+        config.update({key + "_sha256": fingerprint(path) for key, path in extra.items()})
     model = TransferFeatures(args.checkpoint, args.head, ctx.device,
-                             spacing_control=args.spacing_control).eval()
+                             spacing_control=args.spacing_control, **extra).eval()
     with init_wandb_run(name=name, job_type="frozen-transfer", config=config, device=ctx.device,
                         enabled=ctx.is_main, tags=[args.task, "vit-b", "smoke" if args.limit else "transfer"]) as run:
         tracker = StepPerfTracker(device=ctx.device)
         profile = XProfCapture(ctx.device, name, len(loader),
                                enabled=None if ctx.is_main and len(loader) > 3 else False, start_step=3)
+        if ctx.enabled:
+            dist.barrier()
         start = time.perf_counter()
         features = extract(model, loader, tuple(args.budgets), ctx.device, tracker, profile)
         # Keep large validation banks off HBM. On a single host each rank writes once.
         paths = [args.output / f"rank-{rank}.pt" for rank in range(ctx.world_size)]
         if ctx.enabled:
             torch.save(features, paths[ctx.rank])
+            features = None
             dist.barrier()
+        scoring_start = time.perf_counter()
+        if getattr(args, "score_threads", None):
+            torch.set_num_threads(args.score_threads)
+        results, counts = score_budgets(paths, features, config, ctx)
         if ctx.is_main:
-            elapsed = time.perf_counter() - start
-            shards = [torch.load(p, weights_only=True, map_location="cpu", mmap=True)
-                      for p in paths] if ctx.enabled else [features]
-            results = evaluate(shards, config)
-            report = {"config": config, "results": results, "extraction_seconds": elapsed,
+            timing = {"extraction_seconds": scoring_start - start,
+                      "scoring_seconds": time.perf_counter() - scoring_start,
+                      "images_per_second": len(data) / (scoring_start - start)}
+            count_path = args.output / "per_image.json"
+            count_path.write_text(json.dumps(counts, sort_keys=True, allow_nan=False) + "\n")
+            report = {"config": config, "results": results, **timing, "per_image_sha256": fingerprint(count_path),
                       "wandb_url": run.url if is_wandb_active(run) else None}
             output = args.output / "metrics.json"
             output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
@@ -161,20 +218,27 @@ def run_eval(args, ctx):
                 for p in paths:
                     p.unlink()
             if is_wandb_active(run):
+                run.log({f"transfer/{key}": value for key, value in timing.items()})
                 run.log({f"eval/{key}/{metric}": value for key, row in results.items()
                          for metric, value in row.items()})
                 metric = "ImageNet-HR image" if args.task == "hr" else "ADE20K sampled patch"
-                # Each budget needs its own baseline for the table's delta column.
+                charts = [("top1_pct", "top1", "top-1", "Accuracy (%)")]
+                if args.task == "ade":
+                    charts.append(("sample_miou_pct", "miou", "mIoU", "Sampled mIoU (%)"))
+                # Each metric and budget gets its own LookWhere reference.
                 for k in args.budgets:
                     keys = [key for key in results if key.endswith(f"_k{k}")]
-                    log_bar_comparison(
-                        run, chart_key=f"transfer/top1_k{k}", table_key=f"transfer/scores_k{k}",
-                        title=f"{metric} top-1 · ViT-B/14 · {k} patches", ylabel="Accuracy (%)",
-                        labels=keys, values=[results[key]["top1_pct"] for key in keys],
-                        baseline_value=results[f"lookwhere_k{k}"]["top1_pct"],
-                        out_path=args.output / f"top1_k{k}.png",
-                    )
+                    for field, prefix, label, axis in charts:
+                        table = "scores" if prefix == "top1" else "miou_scores"
+                        log_bar_comparison(
+                            run, chart_key=f"transfer/{prefix}_k{k}", table_key=f"transfer/{table}_k{k}",
+                            title=f"{metric} {label} · ViT-B/14 · {k} patches", ylabel=axis,
+                            labels=keys, values=[results[key][field] for key in keys],
+                            baseline_value=results[f"lookwhere_k{k}"][field],
+                            out_path=args.output / f"{prefix}_k{k}.png",
+                        )
                 run.save(str(output), base_path=str(args.output), policy="now")
+                run.save(str(count_path), base_path=str(args.output), policy="now")
             profile.log_to_wandb(run, perf_tracker=tracker, title=name)
     finish_distributed_run(ctx)
 

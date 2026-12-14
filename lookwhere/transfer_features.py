@@ -20,13 +20,19 @@ class TransferFeatures(torch.nn.Module):
     Supply lookwhere_dinov2.pt and a raw v10 S=4 convolutional head state
     dict. Set spacing_control=True to also return lookwhere_nms_k{k}
     features using distance-2 NMS on the same single LookWhere MLP map.
-    The caller controls inference mode and autocast.
+    With that control enabled, baseline and regularized accept a matched
+    pair of raw v10 heads. The caller controls inference mode and autocast.
     """
 
     def __init__(
-        self, checkpoint: Path, head: Path, device: torch.device, *, spacing_control: bool = False
+        self, checkpoint: Path, head: Path, device: torch.device, *, spacing_control: bool = False,
+        baseline: Path | None = None, regularized: Path | None = None,
     ):
         super().__init__()
+        if (baseline is None) != (regularized is None):
+            raise ValueError("Supply both baseline and regularized head paths or neither")
+        if baseline is not None and not spacing_control:
+            raise ValueError("Baseline and regularized heads require spacing_control=True")
         self.spacing_control = spacing_control
         self.model = LookWhereDownstream(
             pretrained_params_path=str(checkpoint),
@@ -37,15 +43,23 @@ class TransferFeatures(torch.nn.Module):
             device=device,
             head_type="mlp",
         )
-        self.head = TokenLearnerSelectorHead(
-            dim=self.model.selector.model.embed_dim,
-            num_tokens=4,
-            variant="v10",
-            sr_mode="conv",
-            sr_ratio=self.model.selector.resolution_multiplier,
-        )
-        self.head.load_state_dict(load_state_dict_cpu(head))
-        self.head.to(device)
+
+        def load_head(path):
+            module = TokenLearnerSelectorHead(
+                dim=self.model.selector.model.embed_dim,
+                num_tokens=4,
+                variant="v10",
+                sr_mode="conv",
+                sr_ratio=self.model.selector.resolution_multiplier,
+            )
+            module.load_state_dict(load_state_dict_cpu(path))
+            return module.to(device)
+
+        self.head = load_head(head)
+        self.continued = torch.nn.ModuleDict()
+        if baseline is not None:
+            self.continued["baseline"] = load_head(baseline)
+            self.continued["regularized"] = load_head(regularized)
         self.eval()
 
     def forward(
@@ -58,8 +72,11 @@ class TransferFeatures(torch.nn.Module):
         interpolated features, using at least five selected patches.
         """
         selected = self.model.selector(images, fp32_resize=True)
-        self.head(selected["patch_tokens"])
-        maps = foveal_maps_at_grid(self.head, _GRID).cpu()
+        foveal = []
+        for head in (self.head, *self.continued.values()):
+            head(selected["patch_tokens"])
+            foveal.append(foveal_maps_at_grid(head, _GRID))
+        maps = (torch.cat(foveal) if self.continued else foveal[0]).cpu()
         mlp_scores = selected["selector_map"].cpu()
         assert mlp_scores.dtype == maps.dtype == torch.float32, (
             f"Expected FP32 ranking maps, got MLP {mlp_scores.dtype} and foveal {maps.dtype}"
@@ -69,13 +86,15 @@ class TransferFeatures(torch.nn.Module):
         prefix = selected["prefix_tokens"]
         features = {}
         for k in budgets:
-            policies = [
-                ("lookwhere", order[:, :k].contiguous()),
-                ("softwhere", select_per_map_nms_batched(maps, k, _GRID, min_dist=2)),
-            ]
+            # Combine independent rows for CPU NMS only. Preserve the original
+            # per-policy extractor shape, order and prefix at every budget.
+            picks = select_per_map_nms_batched(maps, k, _GRID, min_dist=2)
+            original, *continued = picks.chunk(len(foveal))
+            policies = [("lookwhere", order[:, :k].contiguous()), ("softwhere", original)]
             if self.spacing_control:
                 spaced = select_per_map_nms_batched(mlp_scores[:, None], k, _GRID, min_dist=2)
                 policies.append(("lookwhere_nms", spaced))
+            policies.extend(zip(self.continued, continued, strict=True))
             for name, ids in policies:
                 indices = ids.to(images.device)
                 if positions.shape[1] == 0:

@@ -173,3 +173,68 @@ def test_sampled_interpolation_matches_dense(k):
     dense = upsample_grid_nn(ids, values, 37, canonical_ties=True).flatten(1, 2)
     sampled = upsample_grid_nn(ids, values, 37, query_ids=queries, canonical_ties=True)
     assert torch.equal(sampled, dense[torch.arange(3)[:, None], queries])
+
+
+@pytest.mark.parametrize("task", ["hr", "ade"])
+@pytest.mark.parametrize("amp", [False, True], ids=["fp32", "bf16"])
+@torch.inference_mode()
+def test_joint_transfer_matches_individual_heads(paired, tmp_path, task, amp):
+    _, original, reference_head, images = paired
+    checkpoint, head = tmp_path / "lookwhere_dinov2.pt", tmp_path / "head.pt"
+    budgets = (16, 72, 128)
+    methods = ("lookwhere", "softwhere", "lookwhere_nms", "baseline", "regularized")
+    if task == "hr":
+        images = images[:1]
+        positions = torch.empty(1, 0, dtype=torch.long)
+    else:
+        positions = torch.tensor([[0, 36, 37, 74, 615, 684, 1332, 1368, 0, 0],
+                                  [137, 459, 1, 35, 1367, 200, 684, 999, 44, 2]])
+
+    paths, separate = {}, {}
+    with torch.random.fork_rng(devices=[]):
+        for name, peak in (("baseline", 3), ("regularized", 12)):
+            # Distinct peaks make swapping or ignoring the two checkpoints visible.
+            state = reference_head.state_dict()
+            state["sr_refine.2.bias"] = state["sr_refine.2.bias"].clone()
+            state["sr_refine.2.bias"].view(4, 16)[:, peak] += 8
+            paths[name] = tmp_path / f"{name}.pt"
+            save_checkpoint_cpu(state, paths[name])
+            separate[name] = TransferFeatures(checkpoint, paths[name], images.device)
+        joint = TransferFeatures(checkpoint, head, images.device, spacing_control=True, **paths)
+
+    assert all(not module.training for module in joint.modules())
+    selected, tokens, extraction = [], [], []
+    joint.model.selector.register_forward_hook(lambda _, args, out: selected.append(out))
+    for module in joint.modules():
+        if isinstance(module, TokenLearnerSelectorHead):
+            module.register_forward_pre_hook(lambda _, args: tokens.append(args[0]))
+    joint.model.extractor.register_forward_pre_hook(lambda _, args: extraction.append(args))
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+        actual = joint(images, positions, budgets)
+        expected = original(images, positions, budgets)
+        for name, model in separate.items():
+            standalone = model(images, positions, budgets)
+            for k in budgets:
+                expected[f"{name}_k{k}"] = standalone[f"softwhere_k{k}"]
+
+    assert len(selected) == 1 and len(tokens) == 3
+    assert all(t is selected[0]["patch_tokens"] for t in tokens)
+    keys = {f"{name}_k{k}": k for k in budgets for name in methods}
+    assert list(actual) == list(keys)
+    for (key, k), (pixels, prefix, ids) in zip(keys.items(), extraction, strict=True):
+        value = actual[key]
+        assert pixels is images and prefix is selected[0]["prefix_tokens"]
+        assert ids.shape == (len(images), k)
+        assert value.device.type == "cpu" and value.dtype == torch.float32
+        torch.testing.assert_close(value, expected[key], atol=0, rtol=0)
+    assert not torch.equal(actual["baseline_k72"], actual["regularized_k72"])
+
+
+@pytest.mark.parametrize("kwargs,reason", [
+    ({"spacing_control": True, "baseline": "b.pt"}, "both"),
+    ({"spacing_control": True, "regularized": "c.pt"}, "both"),
+    ({"baseline": "b.pt", "regularized": "c.pt"}, "spacing_control"),
+])
+def test_joint_transfer_requires_matched_pair_with_spacing_control(tmp_path, kwargs, reason):
+    with pytest.raises(ValueError, match=reason):
+        TransferFeatures(tmp_path / "weights.pt", tmp_path / "head.pt", torch.device("cpu"), **kwargs)
