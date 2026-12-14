@@ -1435,6 +1435,57 @@ to see how much of the gap remains. Use `--stdout` to rerun the analysis
 without replacing the report. Pass `--pr24 DIR --pr25 DIR` to also check
 the matching historical controls when those study directories are available.
 
+### Quota-aware teacher distillation at 72 patches
+
+Compare two assignments of the same 72 non-overlapping teacher peaks with
+the fixed and mixture heads from the [coverage study](#compare-coverage-aware-selectors-at-72-patches).
+Each map gets a uniform target on 18 distinct sites. Average the four KL
+losses at temperature 0.25 and give that average weight 0.1 alongside
+classification and the original unit-weight spatial KL.
+
+| Flag with `--coverage-weight 0.1` | Assignment of teacher sites |
+|---|---|
+| No assignment flag | Original mixture over all four student maps |
+| `--coverage-assignment rank` | Deal the teacher's greedy distance-2 picks to the maps in turn |
+| `--coverage-assignment spatial` | Sort those picks along the Morton curve, then deal them in turn |
+
+Morton order interleaves the column bits at even positions and row bits
+at odd positions. This distributes nearby targets across maps without
+requiring equal counts in every quadrant. Without a coverage weight the
+original fixed loss remains the default. Both new losses are training-only.
+
+From the repository root on a four-chip TPU, set `PR26` to the original
+completed coverage study directory containing the commit, manifests,
+status files, metrics and trained weights. The launcher checks all four
+controls before reusing them in place. The comparison download alone
+does not contain the weights. The datasets, pretrained inputs and W&B
+credentials must also be available. Use a fresh output group.
+
+```bash
+uv sync --frozen --extra tpu
+export SOFTWHERE_BACKEND=tpu WANDB_MODE=online
+export WANDB_GROUP="quota-$(git rev-parse --short=7 HEAD)"
+PR26=personal/coverage-0a5fdbd
+./tpu/run_tpu_dist.sh tpu/verify_native.py --quota-study --native-nms --compile --deterministic-knn
+./tpu/run_quota_study.sh "$PR26"
+uv run --no-sync python -m lookwhere.quota_study_stats "personal/$WANDB_GROUP"
+```
+
+The four new fits run in rank → spatial order for seed 42 and the reverse
+order for seed 43. Compare each with its own seed's fixed and mixture heads.
+Frozen transfer runs all eight learned selectors, original LookWhere,
+matched distance-2 LookWhere and grid on the full ImageNet-HR and ADE20K
+splits. Throughput covers the joint pass over all eleven policies.
+
+The untimed mask pass compares exact teacher-site overlap for the global
+top 72 student scores, the union of each map's top 18, and the actual
+distance-2 selections. The first two are diagnostic rankings. The greedy
+selector can replace a suppressed site, so the report counts surviving
+quota matches separately from final matches. Each percentage uses 72
+available slots per image. The primary endpoint is component recall on
+masks with at least six eligible small regions. Inspect the paired 95%
+intervals separately by seed before drawing conclusions.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:

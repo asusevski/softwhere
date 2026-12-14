@@ -1,5 +1,6 @@
 """Stage 2 pilot: joint v10 selection and extraction with a frozen LookWhere teacher."""
 
+from functools import cache
 import hashlib
 import math
 from pathlib import Path
@@ -27,6 +28,40 @@ def coverage_kl(maps, teacher_ids):
         peaks = log_p.gather(2, teacher_ids[:, None].expand(-1, maps.size(1), -1))
         log_mix = torch.logsumexp(peaks, dim=1) - math.log(maps.size(1))
         return -log_mix.mean() - math.log(teacher_ids.size(1))
+
+
+@cache
+def _morton_codes():
+    """CPU lookup for row-major patch IDs. Interleave x (even bits), y (odd bits)."""
+    ids = torch.arange(_GRID**2, device="cpu")
+    x, y = ids % _GRID, ids // _GRID
+    code = torch.zeros_like(ids)
+    for bit in range((_GRID - 1).bit_length()):
+        code |= ((x >> bit) & 1) << (2 * bit)
+        code |= ((y >> bit) & 1) << (2 * bit + 1)
+    return code
+
+
+def quota_teacher_ids(teacher_ids, assignment):
+    """Assign the 72 host D2 peaks to four maps by cyclic rank or Morton order."""
+    if (teacher_ids.device.type != "cpu" or teacher_ids.dtype != torch.long
+            or teacher_ids.ndim != 2 or teacher_ids.size(1) != 72):
+        raise ValueError("Expected CPU long teacher IDs [B, 72]")
+    if assignment == "spatial":
+        order = _morton_codes()[teacher_ids].argsort(dim=1, stable=True)
+        teacher_ids = teacher_ids.gather(1, order)
+    elif assignment != "rank":
+        raise ValueError("Expected rank or spatial coverage assignment")
+    return teacher_ids.unflatten(1, (18, 4)).transpose(1, 2).contiguous()
+
+
+def quota_kl(maps, assigned_ids):
+    """Mean over images and maps of KL(uniform on 18 assigned sites || spatial softmax)."""
+    if maps.shape[1:] != (4, _GRID**2) or assigned_ids.shape != (len(maps), 4, 18):
+        raise ValueError("Expected four 37x37 maps and 18 assigned sites per map")
+    with torch.autocast(maps.device.type, enabled=False):
+        log_p = F.log_softmax(maps.float() / COVERAGE_TEMPERATURE, dim=-1)
+        return -log_p.gather(2, assigned_ids).mean() - math.log(assigned_ids.size(2))
 
 
 def _head_digest(head):
@@ -122,8 +157,10 @@ class Stage2Model(nn.Module):
                 logits = pool @ logits @ pool.T
             return (F.softplus(logits) + 1e-6).flatten(2)
 
-    def forward(self, images, resolution, *, coverage=False):
+    def forward(self, images, resolution, *, coverage=False, coverage_assignment=None):
         """Return logits and spatial KL, optionally adding the training-only peak KL."""
+        if coverage_assignment is not None and not coverage:
+            raise ValueError("Quota assignment requires coverage training")
         if coverage and (not self.training or self.native_nms or self.fresh_head
                          or self.foveas != 4 or self.k != 72 or resolution != _GRID):
             raise ValueError("Coverage requires warm four-map training at grid 37, k=72 with host NMS")
@@ -151,7 +188,11 @@ class Stage2Model(nn.Module):
                     if not torch.isfinite(cpu_teacher).all():
                         raise ValueError("Nonfinite coverage teacher scores")
                     peaks = select_per_map_nms_batched(cpu_teacher, self.k, _GRID, min_dist=2)
-                    peak_kl = coverage_kl(maps, peaks.to(images.device))
+                    if coverage_assignment is None:
+                        peak_kl = coverage_kl(maps, peaks.to(images.device))
+                    else:
+                        assigned = quota_teacher_ids(peaks, coverage_assignment)
+                        peak_kl = quota_kl(maps, assigned.to(images.device))
                 else:
                     cpu_maps = maps.detach().cpu()
                 if not torch.isfinite(cpu_maps).all():

@@ -3,7 +3,7 @@
 import torch
 
 from device_utils import all_reduce_sum, amp_autocast
-from sparsity_scores import COVERAGE_SOURCES, SPARSITY_SOURCES
+from sparsity_scores import COVERAGE_SOURCES, QUOTA_SOURCES, SPARSITY_SOURCES
 import stage2_recall as recall
 from transfer_features import _GRID
 
@@ -11,14 +11,32 @@ from transfer_features import _GRID
 _CONTROLS = ("lookwhere", "lookwhere_nms", "grid")
 _COUNTS = ("hits", "totals", "teacher_overlap", "grid_overlap", "spacing_violations")
 _MAPS = ("pairwise_jaccard", "peak_collision", "normalized_entropy")
+_QUOTA = ("pre_teacher_hits", "quota_teacher_hits", "quota_unique", "retained_teacher_hits")
 
 
 def _study_heads(policies):
-    for labels in (SPARSITY_SOURCES, COVERAGE_SOURCES):
+    for labels in (SPARSITY_SOURCES, COVERAGE_SOURCES, QUOTA_SOURCES):
         heads = {f"{label}_d2": label for label in labels}
         if len(policies) == len(_CONTROLS) + len(heads) and set(policies) == {*_CONTROLS, *heads}:
             return heads
-    raise ValueError("Expected the seven distance-2 study policies")
+    raise ValueError("Expected the seven or eleven distance-2 study policies")
+
+
+def _quota_rows(scores, teacher, picks):
+    """Count exact teacher IDs on the full mask pass before and after the quota.
+
+    The shared greedy selector can replace suppressed sites. Track the intersection
+    with the quota set separately, so replacements cannot hide lost teacher hits.
+    The first two rankings are diagnostics, not intermediate NMS states.
+    """
+    if scores.shape[1:] != (4, _GRID**2) or picks.size(1) != 72:
+        raise ValueError("Quota diagnostics require four 37x37 maps and 72 picks")
+    pre = scores.amax(1).argsort(dim=-1, descending=True, stable=True)[:, :72]
+    by_map = scores.argsort(dim=-1, descending=True, stable=True)[:, :, :18]
+    union = torch.zeros_like(teacher).scatter_(1, by_map.flatten(1), True)
+    matched = teacher & union
+    return torch.stack((teacher.gather(1, pre).sum(1), matched.sum(1), union.sum(1),
+                        matched.gather(1, picks).sum(1)), dim=1).float()
 
 
 def _batch_rows(ids, maps, components, batch_size, k):
@@ -27,7 +45,7 @@ def _batch_rows(ids, maps, components, batch_size, k):
 
     heads = _study_heads(ids)
     if set(maps) != set(heads.values()):
-        raise ValueError("Expected all seven spatial policies and four learned heads")
+        raise ValueError("Expected all seven or eleven spatial policies and their learned heads")
     for picks in ids.values():
         if (picks.device.type != "cpu" or picks.dtype != torch.long or picks.shape != (batch_size, k)
                 or ((picks < 0) | (picks >= _GRID**2)).any()
@@ -60,6 +78,8 @@ def _batch_rows(ids, maps, components, batch_size, k):
                     or not torch.isfinite(scores).all()):
                 raise ValueError("Expected finite FP32 learned maps for each spatial policy")
             values = torch.cat((values, recall._map_diagnostics(scores[:n], k)), dim=1)
+            if len(heads) == len(QUOTA_SOURCES):
+                values = torch.cat((values, _quota_rows(scores[:n], teacher, picks)), dim=1)
         yield name, values
 
 
@@ -82,13 +102,18 @@ def _summarize(table, k):
         spatial_spacing_violation_pct=100 * violations.sum().item() / sites,
     )
     counts = {f"spatial_{key}": column.tolist() for key, column in zip(_COUNTS, rows, strict=True)}
+    end = len(_COUNTS) + len(_MAPS)
     if table.size(1) > len(_COUNTS):
-        diagnostics = table[:, len(_COUNTS):].double()
+        diagnostics = table[:, len(_COUNTS):end].double()
         jaccard, collision, entropy = diagnostics.mean(0).tolist()
         scores.update(spatial_mean_pairwise_jaccard=jaccard, spatial_peak_collision_fraction=collision,
                       spatial_mean_normalized_entropy=entropy)
         for key, column in zip(_MAPS, diagnostics.T, strict=True):
             counts[f"spatial_{key}"] = column.long().tolist() if key == "peak_collision" else column.tolist()
+    if table.size(1) > end:
+        for key, column in zip(_QUOTA, table[:, end:].long().T, strict=True):
+            counts[f"spatial_{key}"] = column.tolist()
+            scores[f"spatial_{key.removesuffix('_hits')}_pct"] = 100 * column.sum().item() / sites
     return scores, counts
 
 
@@ -114,7 +139,8 @@ def evaluate_spatial(model, ctx, root, batch_size, workers, k):
         raise ValueError("Expected the full ADE validation split")
 
     owners = torch.zeros(n, 1, dtype=torch.float32)
-    tables = {name: torch.zeros(n, len(_COUNTS) + (len(_MAPS) if name in heads else 0),
+    width = len(_MAPS) + (len(_QUOTA) if len(heads) == len(QUOTA_SOURCES) else 0)
+    tables = {name: torch.zeros(n, len(_COUNTS) + (width if name in heads else 0),
                                 dtype=torch.float32) for name in policies}
     for step, (images, indices, components) in enumerate(loader):
         start = step * batch_size * ctx.world_size + ctx.rank

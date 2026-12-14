@@ -87,6 +87,12 @@ def _source(folder, checkpoint_hash):
             if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"Invalid Stage 2 {field}")
             info[field] = value
+    if "coverage_assignment" in config:
+        assignment = config["coverage_assignment"]
+        if (assignment not in ("rank", "spatial") or info.get("coverage_weight") != 0.1
+                or info.get("coverage_temperature") != 0.25 or info["foveas"] != 4):
+            raise ValueError("Invalid Stage 2 coverage_assignment")
+        info["coverage_assignment"] = assignment
     path = folder / "weights.pt"
     info["weights_sha256"] = _sha256(path)
     if report.get("checkpoint_sha256") != info["weights_sha256"]:

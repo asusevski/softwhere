@@ -13,6 +13,15 @@ from transfer_scores import score_transfer
 
 SPARSITY_SOURCES = ("f42", "b42", "b43", "f43")
 COVERAGE_SOURCES = ("f42", "c42", "c43", "f43")
+QUOTA_SOURCES = COVERAGE_SOURCES + ("q42", "s42", "s43", "q43")
+
+
+def study_sources(*, coverage=False, quota=False):
+    if coverage and quota:
+        raise ValueError("Choose a single transfer study")
+    if quota:
+        return QUOTA_SOURCES
+    return COVERAGE_SOURCES if coverage else SPARSITY_SOURCES
 
 
 def validate_split(task, images, train_count):
@@ -21,16 +30,18 @@ def validate_split(task, images, train_count):
         raise ValueError(f"Incomplete sparsity split for {task}: {images} images including {train_count} train")
 
 
-def validate_sources(sources, *, coverage=False):
+def validate_sources(sources, *, coverage=False, quota=False):
     """Keep coverage-trained heads and changes of transport out of control arms."""
-    expected = COVERAGE_SOURCES if coverage else SPARSITY_SOURCES
+    expected = study_sources(coverage=coverage, quota=quota)
     if set(sources) != set(expected):
-        raise ValueError(f"Expected four Stage 2 sources: {expected}")
+        raise ValueError(f"Expected Stage 2 sources: {expected}")
     for name, provenance in sources.items():
-        weight = 0.1 if name.startswith("c") else 0.0
+        assignment = {"q": "rank", "s": "spatial"}.get(name[0])
+        weight = 0.1 if name.startswith("c") or assignment else 0.0
         if (provenance["arm"] != "fixed" or provenance["seed"] != int(name[1:])
                 or provenance["foveas"] != 4 or provenance["nms_distance"] != 2
                 or provenance["map_weight"] != 1
+                or provenance.get("coverage_assignment") != assignment
                 or provenance.get("coverage_weight", 0) != weight
                 or provenance.get("coverage_temperature") != (0.25 if weight else None)
                 or provenance.get("transport") != ("bf16" if name.startswith("b") else "fp32")):
