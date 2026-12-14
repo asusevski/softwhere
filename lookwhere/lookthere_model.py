@@ -1,4 +1,4 @@
-"""Frozen ImageNet LookThere inference, adapted from Rammohan et al. (Apache-2.0).
+"""ImageNet LookThere adapter, adapted from Rammohan et al. (Apache-2.0).
 
 https://github.com/SreehariRamMohan/lookthere/blob/b42aa768ade481065ded3a2eb6e22e8024aa6174/modeling.py
 Local changes include row-seeded CPU policies, fixed budgets and static padding.
@@ -75,8 +75,7 @@ class _LookThere(nn.Module):
         s.head = nn.ModuleDict({"w1": nn.Linear(768, 3072), "w2": nn.Linear(3072, 16)})
         s.betas = nn.ParameterList([nn.Parameter(torch.zeros(())) for _ in range(2)])
         _restore(s, checkpoint["selector"])
-        # Keep CPU policy parameters available after model.to(device).
-        self.betas = tuple(float(beta.detach().clamp(0, 5)) for beta in s.betas)
+        self.refresh_betas()
 
         self.extractor = e = nn.Module()
         e.model = _backbone(518, 12)
@@ -87,8 +86,16 @@ class _LookThere(nn.Module):
         _restore(e, checkpoint["extractor"])
 
     @torch.no_grad()
+    def refresh_betas(self):
+        """Refresh the host sampler once after training or restoring trained weights."""
+        self.betas = tuple(torch.stack(tuple(self.selector.betas)).cpu().clamp(0, 5).tolist())
+
+    @torch.no_grad()
     def select(self, images):
         """Return FP32 prefix [B,5,768] and offset logits [B,1369]."""
+        return self.select_with_grad(images)
+
+    def select_with_grad(self, images):
         _check_images(images)
         low = F.interpolate(images, size=154, mode="bilinear", align_corners=False)
         tokens = self.selector.model.forward_features(low)
@@ -103,6 +110,10 @@ class _LookThere(nn.Module):
     @torch.no_grad()
     def classify(self, images, prefix, ids, mask):
         """Apply the trained classifier to a valid-first, zero-padded sparse batch."""
+        return self.extractor.head(self.extract_cls(images, prefix, ids, mask)).float()
+
+    def extract_cls(self, images, prefix, ids, mask):
+        """Return the final normalized CLS feature, retaining extractor gradients."""
         _check_packing(images, prefix, ids, mask)
         e = self.extractor
         net = e.model
@@ -116,7 +127,7 @@ class _LookThere(nn.Module):
         bias = x.new_zeros((len(images), 1, 1, x.size(1))).masked_fill(~valid[:, None, None], -torch.inf)
         for block in net.blocks:
             x = block(x, attn_mask=bias)
-        return e.head(net.norm(x)[:, 0]).float()
+        return net.norm(x)[:, 0]
 
 
 def load_model(path):
@@ -139,12 +150,14 @@ def load_model(path):
         return _LookThere(checkpoint).requires_grad_(False).eval()
 
 
-def _cascade(levels, model, generator):
+def _cascade(levels, model, generator, *, scores_only=False):
     for i, base in enumerate(levels):
         adjusted = base
         if i:
             parent = F.interpolate(actions, size=base.shape[-2:], mode="nearest")
             adjusted = base - model.betas[i - 1] * (1 - parent)
+        if scores_only and i == len(levels) - 1:
+            return None, adjusted.flatten()
         if generator is None:
             actions = (adjusted > 0).float()
         else:
@@ -155,8 +168,11 @@ def _cascade(levels, model, generator):
 
 
 @torch.no_grad()
-def policies(logits, row_ids, model):
+def policies(logits, row_ids, model, methods=POLICIES):
     """Return ordered (ascending spatial IDs, forced-nonempty flag) per global HR row."""
+    methods = tuple(methods)
+    if not methods or len(set(methods)) != len(methods) or not set(methods).issubset(POLICIES):
+        raise ValueError("Expected distinct LookThere policy names")
     rows = row_ids.tolist() if isinstance(row_ids, torch.Tensor) else list(row_ids)
     if (not isinstance(rows, list) or not rows or logits.shape != (len(rows), 1369)
             or any(type(row) is not int or not 0 <= row < 5000 for row in rows)):
@@ -165,16 +181,21 @@ def policies(logits, row_ids, model):
     if not torch.isfinite(scores).all():
         raise ValueError("Nonfinite LookThere logits")
     grids = [F.adaptive_avg_pool2d(scores, g) for g in (6, 18, 37)]
-    result = {name: [] for name in POLICIES}
+    result = {name: [] for name in methods}
+    seeds = [i for i in range(3) if f"native{i}" in result]
+    budgets = [k for k in _BUDGETS if f"k{k}" in result]
     for i, row in enumerate(rows):
         levels = [grid[i:i + 1] for grid in grids]
-        for seed in range(3):
+        for seed in seeds:
             rng = torch.Generator(device="cpu").manual_seed(seed * 5000 + row)
             selection, _ = _cascade(levels, model, rng)
             result[f"native{seed}"].append(selection)
-        threshold, fine = _cascade(levels, model, None)
-        result["threshold"].append(threshold)
-        order = fine.argsort(descending=True, stable=True).tolist()
-        for k in _BUDGETS:
-            result[f"k{k}"].append((sorted(order[:k]), False))
+        if budgets or "threshold" in result:
+            threshold, fine = _cascade(levels, model, None, scores_only="threshold" not in result)
+            if "threshold" in result:
+                result["threshold"].append(threshold)
+            if budgets:
+                order = fine.argsort(descending=True, stable=True)[:max(budgets)].tolist()
+                for k in budgets:
+                    result[f"k{k}"].append((sorted(order[:k]), False))
     return result

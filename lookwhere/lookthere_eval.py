@@ -141,7 +141,8 @@ def new_rows(methods):
 
 
 @torch.no_grad()
-def extract(model, loader, methods, ctx, name, *, replay=False, warm=False):
+def extract(model, loader, methods, ctx, name, *, replay=False, warm=False,
+            profile_label="lookthere_forward", selected_only=False):
     steps = 3 if warm else 8 if replay else len(loader)
     capture = XProfCapture(ctx.device, name, steps, start_step=3, active_steps=5,
                            enabled=None if replay and ctx.is_main else False)
@@ -152,14 +153,17 @@ def extract(model, loader, methods, ctx, name, *, replay=False, warm=False):
     with capture:
         for step, (images, labels, indices) in enumerate(islice(loader, steps)):
             tracker.start_step()
-            with capture.step_context(step, label="lookthere_forward"):
+            with capture.step_context(step, label=profile_label):
                 rows = indices[:, 0].tolist()
                 out["row_ids"].extend(rows)
                 out["labels"].extend([x.nonzero().flatten().tolist() for x in labels])
                 images = images.to(ctx.device)
                 with amp_autocast(ctx.device):
                     prefix, logits = model.select(images)
-                chosen = policies(logits, rows, model)
+                # Keep PR #36 timings reproducible. Standalone policy timings should
+                # build only the requested masks, including on the host.
+                chosen = (policies(logits, rows, model, methods=methods) if selected_only
+                          else policies(logits, rows, model))
                 widths = capacities(chosen, methods, ctx)
                 for method in methods:
                     sites, fallback = zip(*chosen[method], strict=True)
@@ -177,6 +181,8 @@ def extract(model, loader, methods, ctx, name, *, replay=False, warm=False):
             if step % 25 == 0:
                 print(f"LookThere {step+1}/{steps}", flush=True)
     synchronize(ctx.device)
+    if selected_only:
+        tracker.stop()
     return out, time.perf_counter()-start, tracker, capture
 
 
@@ -198,7 +204,7 @@ def reference_predictions(path, dataset, indices, ctx):
     return result
 
 
-def combine(shards, methods, count=IMAGES):
+def combine(shards, methods, count=IMAGES, *, reference=True):
     """Strip only known sampler padding and check rank-order ownership."""
     merged = new_rows(methods)
     for rank, part in enumerate(shards):
@@ -211,11 +217,13 @@ def combine(shards, methods, count=IMAGES):
                 if len(source[key]) != len(order):
                     raise ValueError("Incomplete rank output")
                 dest[key].extend(source[key][:size])
-        append(merged, part, ("row_ids", "labels", "reference"))
+        append(merged, part, ("row_ids", "labels", "reference") if reference else ("row_ids", "labels"))
         for name in methods:
             append(merged["policies"][name], part["policies"][name], merged["policies"][name])
     if merged["row_ids"] != list(range(count)):
         raise ValueError("Extra or missing HR records")
+    if not reference:
+        del merged['reference']
     return merged
 
 
