@@ -35,10 +35,22 @@ def test_six_counterbalanced_disjoint_windows():
     ([float("nan")] * 4, "missing_peak"), ([True] * 4, "missing_peak"),
 ])
 def test_four_rank_measured_headroom(peaks, expected):
-    row = dict(peak_gib=peaks, capacity_gib=[10] * 4)
+    row = dict(peak_gib=peaks, capacity_gib=[10] * 4, peak_scope=["runtime_process"] * 4)
     assert study.safety(row) == expected
     assert study.safety(dict(row, peak_scope=["hbm_util"] * 4)) == "missing_peak"
     assert study.safety(dict(row, capacity_gib=[10] * 3)) == "missing_peak"
+
+
+def test_only_smoke_accepts_a_short_probe():
+    row = dict(peak_gib=[8] * 4, capacity_gib=[10] * 4)
+    assert study.safety(row) == "missing_peak"
+    row.update(peak_scope=["runtime_process", "xprof_lifetime"] * 2, probe_seconds=1.)
+    assert study.safety(row) == "ok"
+    row["peak_scope"][2] = "xprof_probe"
+    assert study.safety(row) == "missing_peak"
+    assert study.safety(row, allow_probe=True) == "ok"
+    row["peak_gib"][2] = 9.5
+    assert study.safety(row, allow_probe=True) == "headroom"
 
 
 @pytest.fixture
@@ -87,6 +99,7 @@ def test_all_selects_only_six_strict_gains_and_stops_scaling(configured, slow_pa
     assert all(job["batch"] != 48 for job in seen)
     winners = study.read(root / "winner.json")
     assert set(winners) == set(study.PHASES)
+    assert all(c["source_sha256"] == queue.source for c in queue.index["comparisons"].values())
     for phase in study.PHASES:
         rows = [job for job in seen if job["phase"] == phase and job["mode"] == "screen"]
         assert [j["batch"] for j in rows if j["variant"] == "reference"] == [16, 24, 32, 40]
@@ -125,7 +138,27 @@ else:
     assert "WANDB_RUN_ID" not in os.environ and "WANDB_SWEEP_ID" not in os.environ
 print("==> Launching torchrun --nproc_per_node=4 fixture", flush=True)
 fault = os.getenv("FAULT", "")
-if fault == "timeout":
+if fault in ("orphan", "detached_timeout", "ignore_term"):
+    import signal
+    # Mimic a detached TorchElastic session that outlives torchrun.
+    if not os.fork():
+        os.setsid()
+        os.closerange(3, 256)
+        def stop(*_):
+            time.sleep(.1)
+            with open(os.environ["LOCK41"]) as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    (out / "locked").touch()
+            os._exit(0)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN if fault == "ignore_term" else stop)
+        (out / "session").write_text(str(os.getpid()))
+        time.sleep(10)
+        os._exit(2)
+    while not (out / "session").exists():
+        time.sleep(.01)
+if fault in ("timeout", "detached_timeout", "ignore_term"):
     time.sleep(90)
 if fault == "exit":
     raise SystemExit(9)
@@ -134,8 +167,10 @@ if fault == "fatal":
 for rank in range(3 if fault == "cleanup" else 4):
     print("Completed ImageNet trial rank=" + str(rank))
 metrics = dict(spec, status="ok", seconds=spec["images"]/100, ips=100, loss=1., timings={},
-               digest="a"*64, peak_scope=["xprof_probe"]*4, probe_seconds=1.5,
+               digest="a"*64, peak_scope=["runtime_process","xprof_lifetime"]*2, probe_seconds=1.5,
                peak_gib=[1,2,3,4], capacity_gib=[10]*4, replay_verified=1, start_update=8000)
+if fault == "short":
+    metrics["peak_scope"] = ["xprof_probe"]*4
 full, tail = divmod(spec["images"], 4 * spec["batch"])
 metrics["updates"] = full + bool(tail)
 for i in range(4):
@@ -170,10 +205,16 @@ def cli(configured, tmp_path):
     tpu.mkdir()
     shutil.copy(study.REPO / "tpu/throughput41.sh", tpu)
     code = Path(study.__file__).read_text()
-    (tpu / "study41.py").write_text(code.replace("shutil.disk_usage(directory).free", "30 * 2**30"))
+    code = code.replace("shutil.disk_usage(directory).free", "30 * 2**30")
+    (tpu / "study41.py").write_text(code.replace("SHUTDOWN_GRACE = 45", "SHUTDOWN_GRACE = .4"))
     fake = tpu / "run_tpu_dist.sh"
     fake.write_text(f"#!{sys.executable} -IB\n" + WORKER)
     fake.chmod(0o700)
+    for name in study.SOURCES:
+        path = tmp_path / name
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("fixture")
     check = tmp_path / "pgrep"
     check.write_text('#!/bin/bash\n[[ $FAULT == busy ]] && exit 0\nexit 1\n')
     check.chmod(0o700)
@@ -190,7 +231,7 @@ def cli(configured, tmp_path):
 
 
 def test_cli_smoke_isolated(configured, cli):
-    result = cli("smoke")
+    result = cli("smoke", fault="short")
     assert result.returncode == 0, result.stderr
     root = Path(configured["STUDY41_ROOT"])
     rows = study.read(root / "index.json")["trials"]
@@ -199,6 +240,32 @@ def test_cli_smoke_isolated(configured, cli):
         assert row["status"] == "ok" and row["probe_seconds"] == 1.5 and row["wall_seconds"] > 0
         assert row == study.read(root / row["output"] / "receipt.json")
     assert not list(root.parent.glob(".w-*"))
+
+
+@pytest.mark.parametrize("mode", ["batch", "sync", "all"])
+def test_probe_only_cannot_promote(configured, cli, mode):
+    result = cli(mode, fault="short")
+    assert result.returncode != 0
+    root = Path(configured["STUDY41_ROOT"])
+    rows = study.read(root / "index.json")["trials"]
+    assert len(rows) == 1 and rows[0]["status"] == "missing_peak"
+    assert not (root / "winner.json").exists()
+
+
+@pytest.mark.parametrize("fault", ["orphan", "detached_timeout", "ignore_term"])
+def test_detached_sessions_reaped_before_unlock(configured, cli, fault):
+    assert 30 < study.SHUTDOWN_GRACE < study.SHUTDOWN_MARGIN
+    result = cli("smoke", "--max-seconds", "1", fault=fault)
+    assert result.returncode != 0
+    root = Path(configured["STUDY41_ROOT"])
+    row, = study.read(root / "index.json")["trials"]
+    out = root / row["output"]
+    assert row["status"] == ("aborted" if fault == "orphan" else "timeout")
+    assert not (Path("/proc") / (out / "session").read_text()).exists()
+    if fault != "ignore_term":
+        assert (out / "locked").exists()
+    with open(configured["LOCK41"]) as f:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 @pytest.mark.parametrize("fault", ["cleanup", "missing", "mismatch", "exit", "fatal", "timeout",
@@ -212,12 +279,21 @@ def test_cli_failure_receipt(configured, cli, fault):
         assert rows[0]["status"] == "timeout"
 
 
-def test_sync_windows_are_sealed_and_never_counted_twice(configured, cli):
+def test_sync_windows_are_sealed_and_never_counted_twice(configured, cli, tmp_path):
     root = Path(configured["STUDY41_ROOT"])
     assert cli("sync").returncode == 0
     assert cli("sync", fault="exit").returncode == 0
-    trials = study.read(root / "index.json")["trials"]
+    index = study.read(root / "index.json")
+    trials = index["trials"]
     assert len(trials) == 12
+    assert all(t["source_sha256"] == index["source_sha256"] for t in trials)
+    for name in ("lookwhere/imagenet_train.py", "lookwhere/imagenet_perf_log.py", "tpu/throughput41.sh",
+                 "uv.lock", "MANIFEST41/manifest.json", "IMAGENET_PACK/manifest.json"):
+        source = tmp_path / name
+        before = source.read_bytes()
+        source.write_bytes(before + b"\n")
+        assert "Changed or unsealed" in cli("sync").stderr
+        source.write_bytes(before)
     path = root / trials[-1]["output"] / "result.json"
     study.write(path, dict(study.read(path), digest="b" * 64))
     assert cli("sync").returncode != 0
@@ -243,17 +319,19 @@ def test_sweep_lock_identity_exclusivity_and_reuse(configured, cli):
     target.mkdir(mode=0o700, parents=True)
     spec.update(output=str(target), data=configured["IMAGENET_PACK"], weights=configured["DINO_WEIGHTS"],
                 manifest=configured["MANIFEST41"])
-    study.write(root / "winner.json", {"dense": study.settings(spec)})
     path = target / "spec.json"
     study.write(path, spec)
     args = ("trial", "--spec", str(path))
     assert cli("smoke", fault="busy").returncode != 0
+    assert not (root / "index.json").exists()
+    assert cli("smoke").returncode == 0
+    study.write(root / "winner.json", {"dense": study.settings(spec)})
     with open(configured["LOCK41"]) as parent, open(configured["DINO_WEIGHTS"]) as other:
         assert cli(*args, fd=parent.fileno()).returncode != 0
         fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert cli("smoke").returncode != 0
         assert cli(*args, fd=other.fileno()).returncode != 0
-        assert not (root / "index.json").exists()
+        assert not (target / "launch.log").exists()
         trial = cli(*args, fd=parent.fileno())
         assert trial.returncode == 0, trial.stderr
         assert cli(*args, fd=parent.fileno()).returncode != 0

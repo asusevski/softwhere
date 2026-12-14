@@ -63,7 +63,7 @@ def test_training_and_rollback(tmp_path, runs, monkeypatch):
     first.log(3, {"val/top1_pct": 99.0})
     first.finish(False)
     assert sys.argv[1:] == ["--root", "/private"]
-    assert runs[0].options["config"] == dict(seed=42, grid_stages=[6, 18, 37], dino_sha256="a" * 64, phase="train")
+    assert runs[0].options["config"] == dict(seed=42, grid_stages=[6, 18, 37], dino_sha256="a" * 64, phase="train", hostname="four-chip-v6e")
     runs[0].finish.assert_called_once_with(exit_code=1)
     runs[0].log.assert_any_call({"train/step": 1, "train/loss": 4.0, "train/images_per_second": 64.5})
     with log.open("ab") as f:
@@ -341,3 +341,21 @@ def test_offline_milestone_needs_online_confirmation(tmp_path, runs, monkeypatch
     online.log(302000, {"train/starting_update": 302000})
     online.finish(True)
     assert json.loads(state.read_text())["confirmed_milestones"]["warmup"]["url"]
+
+
+def test_milestone_metadata_uses_weight_sha_and_stored_sampling(tmp_path):
+    import hashlib
+
+    from lookwhere.imagenet_telemetry import _weights_metadata
+    from tpu.rank_checkpoint import state_digest
+
+    p = tmp_path / "warmup.pt"
+    p.write_bytes(b"pinned weight example")
+    meta = dict(temperature=1., logit_offset=3., sha256=hashlib.sha256(p.read_bytes()).hexdigest())
+    index = dict(completed=350000, sha256="rolling", milestones={"warmup": meta})
+    index["index_sha256"] = state_digest(index)
+    (tmp_path / "latest.json").write_text(json.dumps(index))
+    assert _weights_metadata(p, 300285) == dict(meta, step=300285)
+    p.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="checksum"):
+        _weights_metadata(p, 300285)

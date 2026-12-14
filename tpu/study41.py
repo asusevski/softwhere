@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -25,6 +26,18 @@ VARIANTS = ("reference", "scheduled", "prefetch", "compile", "compile-step", "bf
 WINDOW = 7680
 SCREEN = 1920  # Common multiple of every global batch in the ladder.
 MODES = ("smoke", "batch", "sync", "prefetch", "compile", "all", "profile", "trial")
+SHUTDOWN_GRACE = 45  # TorchElastic allows its separately sessioned workers 30 seconds.
+SHUTDOWN_MARGIN = 60  # Sweep controller reserves this outside --max-seconds.
+SOURCES = (
+    "uv.lock", "softwhere_config.py",
+    "tpu/study41.py", "tpu/throughput41.sh", "tpu/run_tpu_dist.sh", "tpu/rank_checkpoint.py",
+    "tools/imagenet_schedule.py", "tools/imagenet_sweep41.py", "tools/pack_imagenet.py", "tools/stage_imagenet.py",
+    "lookwhere/device_utils.py", "lookwhere/wandb_xprof.py", "lookwhere/data/augment.py",
+    "lookwhere/lookthere_grpo.py", "lookwhere/lookthere_model.py",
+    "lookwhere/imagenet_data.py", "lookwhere/imagenet_eval.py", "lookwhere/imagenet_objective.py",
+    "lookwhere/imagenet_partitions.py", "lookwhere/imagenet_perf.py", "lookwhere/imagenet_perf_log.py",
+    "lookwhere/imagenet_recovery.py", "lookwhere/imagenet_telemetry.py", "lookwhere/imagenet_train.py",
+)
 
 
 class Stop(RuntimeError):
@@ -39,6 +52,18 @@ def require(condition, reason):
 def read(path):
     require(path.is_file() and not path.is_symlink(), "Missing or linked receipt")
     return json.loads(path.read_bytes())
+
+
+def source_sha256(inputs):
+    """Seal the executable bundle and both manifests without recording private paths."""
+    files = {name: REPO / name for name in SOURCES}
+    for key in ("manifest", "data"):
+        files[key] = Path(inputs[key]) / "manifest.json"
+    hashes = {}
+    for name, path in files.items():
+        require(path.is_file() and not path.is_symlink(), "Missing or linked study input")
+        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def write(path, value):
@@ -134,18 +159,46 @@ def environment(spec, scratch):
     return env
 
 
-def terminate(process):
-    """Only signal the process group created for this attempt."""
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    process.wait()
+def supervise():
+    """Adopt orphaned ranks, including workers TorchElastic put in their own sessions."""
+    # This standalone, single-threaded Linux launcher owns only one subprocess tree.
+    require(not Path("/proc/thread-self/children").read_text().strip(), "Unexpected launcher children")
+    pr_set_child_subreaper = 36
+    require(ctypes.CDLL(None).prctl(pr_set_child_subreaper, 1, 0, 0, 0) == 0, "Cannot supervise ranks")
+
+
+def drain(process):
+    """Wait for ECHILD before releasing either lock. Never signal another job by name."""
+    start = time.monotonic()
+    # Allow short-lived helpers a moment to exit after a normal torchrun return.
+    grace = 1 if process.returncode is not None else 0
+    sent = set()
+    while True:
+        if process.poll() is not None:
+            while True:
+                try:
+                    pid, _ = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    return bool(sent)
+                if pid == 0:
+                    break
+        elapsed = time.monotonic() - start
+        if elapsed >= grace:
+            sig = signal.SIGTERM if elapsed < SHUTDOWN_GRACE + grace else signal.SIGKILL
+            # All direct children are ours. A live child's PID cannot be reused
+            # until reaped. As parents exit, new orphan sessions appear here.
+            for pid in map(int, Path("/proc/thread-self/children").read_text().split()):
+                if (pid, sig) in sent:
+                    continue
+                try:
+                    if os.getsid(pid) == pid:
+                        os.killpg(pid, sig)
+                    else:
+                        os.kill(pid, sig)
+                    sent.add((pid, sig))
+                except ProcessLookupError:
+                    pass
+        time.sleep(.05)
 
 
 def execute(spec, fds, root, deadline):
@@ -154,13 +207,35 @@ def execute(spec, fds, root, deadline):
     with tempfile.TemporaryDirectory(dir=root, prefix=".w-") as tmp, (output / "launch.log").open("xb") as log:
         env = environment(spec, Path(tmp))
         require(time.monotonic() < deadline, "Elapsed-time cap")
-        process = subprocess.Popen(cmd, cwd=REPO, env=env, pass_fds=fds, start_new_session=True,
-                                   stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        supervise()
+        cancelled = False
+
+        def cancel(*_):
+            nonlocal cancelled
+            cancelled = True
+
+        # Defer repeated signals across spawn and cleanup to keep the locks held.
+        previous = {s: signal.signal(s, cancel) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         try:
-            return process.wait(timeout=deadline - time.monotonic())
-        except BaseException:
-            terminate(process)
-            raise
+            process = subprocess.Popen(cmd, cwd=REPO, env=env, pass_fds=fds, start_new_session=True,
+                                       stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            try:
+                while not cancelled:
+                    try:
+                        process.wait(timeout=min(1, deadline - time.monotonic()))
+                        break
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() >= deadline:
+                            raise
+            finally:
+                forced = drain(process)
+            if cancelled:
+                raise KeyboardInterrupt
+            require(not forced, "Workers survived torchrun exit")
+            return process.returncode
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 def check_log(output):
@@ -233,10 +308,13 @@ def pairs(label, phase, challenger):
                            offset=offset, pair=pair, arm=arm, **(settings(challenger) if arm == "B" else {}))
 
 
-def safety(result):
+def safety(result, *, allow_probe=False):
+    """Short XProf windows can establish smoke readiness, never promotion."""
     scopes = result.get("peak_scope")
-    if scopes is not None and (not isinstance(scopes, list) or len(scopes) != 4 or not all(
-            s in ("runtime_process", "xprof_probe", "xprof_lifetime") for s in scopes)):
+    allowed = ("runtime_process", "xprof_lifetime") + (("xprof_probe",) if allow_probe else ())
+    if not isinstance(scopes, list) or len(scopes) != 4 or any(s not in allowed for s in scopes):
+        return "missing_peak"
+    if any(s.startswith("xprof_") for s in scopes) and not positive(result.get("probe_seconds")):
         return "missing_peak"
     return {True: "ok", False: "headroom", None: "missing_peak"}[headroom(result)]
 
@@ -269,14 +347,23 @@ class Study:
                      Path(self.inputs["manifest"]) / "manifest.json"):
             require(path.is_file() and not path.is_symlink() and path.stat().st_size, "Missing trial input")
         self.index_path = root / "index.json"
-        self.index = read(self.index_path) if self.index_path.exists() else {"trials": [], "comparisons": {}}
+        self.source = source_sha256(self.inputs)
         manifest = hashlib.sha256((Path(self.inputs["manifest"]) / "manifest.json").read_bytes()).hexdigest()
-        require(self.index.setdefault("manifest_sha256", manifest) == manifest, "Changed partition manifest")
+        if self.index_path.exists():
+            self.index = read(self.index_path)
+            require(self.index.get("source_sha256") == self.source, "Changed or unsealed study bundle")
+        else:
+            require(not (root / "winner.json").exists(), "Missing winner provenance")
+            self.index = dict(trials=[], comparisons={}, source_sha256=self.source, manifest_sha256=manifest)
         self.limit = seconds
         self.scope = "trial"
 
+    def check_source(self):
+        require(source_sha256(self.inputs) == self.source, "Study bundle changed during run")
+
     def guard(self, spec):
         idle()
+        self.check_source()
         require(time.monotonic() < self.deadline, "Elapsed-time cap")
         # Account for 6 training and 3 scoring workers per rank, prefetch factor 2.
         queued = 0 if spec["mode"] in ("smoke", "restore") else 4 * 6 * 2 * spec["batch"]
@@ -304,7 +391,7 @@ class Study:
         receipt = {k: spec[k] for k in ("name", "mode", "phase", "variant", "batch", "pair", "arm",
                                          "features", "offset", "warmup", "images")}
         receipt.update(output=str(out.relative_to(self.root)), started=time.time(), status="running", scope=self.scope,
-                       spec_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+                       source_sha256=self.source, spec_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
         self.index["trials"].append(receipt)
         write(self.index_path, self.index)
         start = time.monotonic()
@@ -312,6 +399,7 @@ class Study:
             rc = execute(spec, self.fds, self.scratch, self.deadline)
             receipt["exit_code"] = rc
             idle()
+            self.check_source()
             failure = check_log(out)
             if rc or failure:
                 receipt["status"] = failure if failure == "oom" or not rc else "worker_failed"
@@ -332,11 +420,8 @@ class Study:
             if not valid(result, spec):
                 receipt["status"] = "invalid_result"
                 return None
-            receipt["status"] = safety(result)
-            scopes = result.get("peak_scope")
-            if not isinstance(scopes, list) or (any(s in scopes for s in ("xprof_probe", "xprof_lifetime"))
-                                                and not positive(result.get("probe_seconds"))):
-                receipt["status"] = "missing_peak"
+            smoke = self.scope == "smoke" and spec["mode"] in ("smoke", "restore")
+            receipt["status"] = safety(result, allow_probe=smoke)
             for key in ("seconds", "ips", "peak_gib", "capacity_gib", "peak_scope", "probe_seconds",
                         "rank_step_seconds", "run_url", "profile_url", "timings", "updates", "start_update"):
                 if key in result:
@@ -375,6 +460,8 @@ class Study:
             return self.trial(spec)
         require(len(done) == 1, "Duplicate confirmation")
         receipt = done[0]
+        self.check_source()
+        require(receipt.get("source_sha256") == self.source, "Changed confirmation bundle")
         out = self.root / receipt["output"]
         expected = dict(spec, **self.inputs, output=str(out))
         checked_spec(expected, self.inputs, self.root)
@@ -390,6 +477,8 @@ class Study:
     def confirm(self, label, phase, challenger):
         results = {"A": [], "B": []}
         key = label + "-" + phase
+        previous = self.index["comparisons"].get(key)
+        require(previous is None or previous.get("source_sha256") == self.source, "Changed comparison bundle")
         for spec in pairs(label, phase, challenger):
             row = self.window(spec)
             require(row, "Incomplete confirmation")
@@ -400,8 +489,9 @@ class Study:
         ratios = [b["ips"] / a["ips"] for a, b in matched]
         arm = "B" if min(ratios) > 1.05 else "A"
         # For six independent pairs, the extremes bracket the median with 96.875% coverage.
+        self.check_source()
         self.index["comparisons"][key] = dict(ratios=ratios, selected=arm, challenger=challenger,
-                                               median_interval=[min(ratios), max(ratios)])
+                                               source_sha256=self.source, median_interval=[min(ratios), max(ratios)])
         write(self.index_path, self.index)
         chosen = results[arm]
         return {**settings(chosen[0]), "ips": len(chosen) / math.fsum(1 / t["ips"] for t in chosen)}
@@ -485,6 +575,7 @@ class Study:
                 write(self.index_path, self.index)
             winners[phase] = self.confirm("primary", phase, frozen[phase])
         if mode == "all":
+            self.check_source()
             write(self.root / "winner.json", winners)
 
 
@@ -492,7 +583,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=MODES)
     parser.add_argument("--spec", type=Path)
-    parser.add_argument("--max-seconds", type=int, default=14400, help="Elapsed limit for the entire command")
+    parser.add_argument("--max-seconds", type=int, default=14400,
+                        help=f"Total work budget. Allow {SHUTDOWN_MARGIN}s separately for worker shutdown.")
     args = parser.parse_args(argv)
     if (args.mode == "trial") != bool(args.spec) or args.max_seconds <= 0:
         parser.error("Use --spec only and always for trial, with a positive elapsed limit")

@@ -478,14 +478,17 @@ def execute(spec, ctx):
     run = _runner(model, opts, spec, features, ctx, start)
     compiled = {}
     with _kernels(model, features, ctx, compiled):
+        warmup = time.perf_counter()
         if spec["warmup"]:
             _outside_timer(spec, loader, slots, run, ctx, stream, spec["warmup"])
             if reset() != start:
                 raise ValueError("Recovery changed during warmup")
         synchronize(ctx.device)
+        warmup = time.perf_counter() - warmup
         tracker.start()
         result.update(_measure(spec, loader, slots, run, ctx, stream, features, tracker))
 
+    result["timings"]["warmup"] = warmup
     result.update(digest=_digest(model, opts, ctx), updates=len(slots), start_update=start)
     if spec["mode"] in ("smoke", "restore"):
         if reset() != start:
@@ -496,7 +499,9 @@ def execute(spec, ctx):
             raise ValueError("PR40 model or optimizer replay mismatch")
         result["replay_verified"] = 1
     if spec["mode"] in _HELD_OUT:
+        validation = time.perf_counter()
         result.update(_evaluate(spec, model, loader.dataset.rows, ctx))
+        result["timings"]["validation"] = time.perf_counter() - validation
 
     # Tracker requests one additional disposable update only when counters are
     # unavailable. The measured digest, scores and private predictions are sealed.

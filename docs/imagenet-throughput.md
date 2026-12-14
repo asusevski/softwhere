@@ -24,3 +24,37 @@ Rank non-H3 candidates by tuning cross-entropy, then top-1 and throughput. Compa
 ## Reporting
 
 Report phase rates, failure and retry counts, per-chip peaks, duty, timing, cold overhead, measured versus projected costs and the remaining host lifetime. Compare continuation and fresh schedules using exact valid-image exposure by grid and separately itemized contingencies. Keep traces and figures in W&B and the PR conversation. Preserve the original study group and all data privately. Do not use licensed images in published artifacts.
+
+## Reproduce a private four-chip pilot
+
+Run inside a separate checkout on the same host with the pinned pack, model and locked TPU environment from the parent study. Set `IMAGENET_PACK` to the absolute packed directory, `DINO_WEIGHTS` to the absolute model file and `LOCK41` to the existing physical study lock. Use an ignored, private `.env` for W&B authentication. Keep the parent directory on persistent storage. Never use a new lock for the same four chips.
+
+```bash
+set -euo pipefail
+umask 077
+: "${PARENT_TRAIN:?absolute PR 40 train directory}"
+: "${PILOT:?new absolute private directory}"
+: "${LOCK41:?existing study lock}"
+: "${IMAGENET_PACK:?packed source}"
+: "${DINO_WEIGHTS:?pinned weights}"
+export LOCK41 IMAGENET_PACK DINO_WEIGHTS
+export MANIFEST41="$PILOT/partitions" RECOVERY41="$PILOT/replay"
+export HISTORY40="$PARENT_TRAIN/history.ndjson" STUDY41_ROOT="$PILOT/results"
+export WANDB_MODE=online WANDB_PROJECT=softwhere SOFTWHERE_BACKEND=tpu
+mkdir -m 700 "$PILOT"
+mkdir -m 700 "$RECOVERY41"
+cp -a "$PARENT_TRAIN"/{config.json,recovery} "$RECOVERY41/"
+diff -qr "$PARENT_TRAIN/recovery" "$RECOVERY41/recovery"
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 uv run --no-sync python -m lookwhere.imagenet_partitions \
+  --data "$IMAGENET_PACK" --output "$MANIFEST41" --exclude-first 1031424
+make benchmark-imagenet
+make benchmark-imagenet-profile
+make sweep-imagenet
+make report-imagenet
+```
+
+The exclusion covers 16,000 committed updates plus a conservative 116-update margin at global batch 64. Recompute the bound before using a different parent run. Training and scoring read only the sealed training index. The official validation index supplies hashes for overlap detection. Keep private row lists, prediction arrays and recovery states out of publications.
+
+The full benchmark starts with a disposable recovery replay and empty-rank tail checks. For targeted diagnostics, use `make benchmark-imagenet-smoke`, `make benchmark-imagenet-sync`, `make benchmark-imagenet-batch`, `make benchmark-imagenet-prefetch` or `make benchmark-imagenet-compile`. The ladder and individual feature switches live in `tpu/study41.py`. Each trial records its exact JSON configuration, four-rank sample totals, elapsed time and telemetry in a fresh private directory. A missing peak blocks promotion. A separately instrumented probe describes the observed update and may miss a transient earlier peak. A skipped independent stream cannot establish a prefetch improvement.
+
+Only the complete benchmark writes `winner.json`. Keep this file fixed for profiles and the native W&B grid. The sweep owns the physical lock and reuses its recorded deadline. Interrupted or incomplete evidence cannot justify a recipe change. The launchers never submit full training or provision capacity.

@@ -50,7 +50,7 @@ def _memory(device):
                 value = int(counter())
                 if value > 0:
                     return value / 2**30
-            except (AttributeError, NotImplementedError, RuntimeError, TypeError, ValueError):
+            except (AttributeError, NotImplementedError, RuntimeError, TypeError, ValueError, OSError):
                 continue
         return None
 
@@ -81,10 +81,12 @@ def _probe_memory(directory):
         lifetime = int(summary.get("peakBytesUsageLifetime") or 0)
     except (TypeError, ValueError):
         return None, None, 0
-    high = peak or lifetime
-    if not 0 < high <= capacity:
+    high = max(peak, lifetime)
+    if not 0 < high <= capacity or min(peak, lifetime) < 0:
         return None, None, 0
-    return high / 2**30, capacity / 2**30, 2 if peak else 3
+    # A shorter window cannot establish a process peak. A contradictory
+    # lifetime below an observed allocation is also diagnostic only.
+    return high / 2**30, capacity / 2**30, 3 if lifetime == high else 2
 
 
 def _ranks(ctx, host_seconds, measured=None):
@@ -113,7 +115,7 @@ def _open(config, ctx):
     argv, sys.argv = sys.argv, sys.argv[:1]
     try:
         run = wb.init_wandb_run(name=config["name"], job_type="imagenet-perf", device=ctx.device,
-                                config={**config, "hostname": "four-chip-v6e"}, tags=["imagenet-1k", config["mode"], config["phase"]])
+                                config=config, tags=["imagenet-1k", config["mode"], config["phase"]])
     finally:
         sys.argv = argv
         for key, value in old.items():
@@ -204,8 +206,14 @@ class Tracker41:
             with capture, capture.step_context(0, label="hbm_probe"):
                 callback(0)
             synchronize(ctx.device)
-            measured = _probe_memory(Path(tmp))
-        self.ranks = _ranks(ctx, self.host_seconds, measured)
+            peak, cap, source = _probe_memory(Path(tmp))
+        # A different rank may have needed the probe. Preserve any reliable
+        # local process counter, including when only the capacity was missing.
+        runtime = self.ranks["peak_gib"][ctx.rank]
+        capacity = self.ranks["capacity_gib"][ctx.rank] or cap
+        if runtime and capacity and (peak or 0) <= runtime <= capacity:
+            peak, cap, source = runtime, capacity, 1
+        self.ranks = _ranks(ctx, self.host_seconds, (peak, cap, source))
         self.ranks["probe_seconds"] = time.perf_counter() - start
 
     def log(self, step, metrics):
@@ -220,7 +228,7 @@ class Tracker41:
         upload = base._ArtifactRun(run) if run is not None else None
         stats = self.capture.log_to_wandb(upload, perf_tracker=self.perf,
                                          title=f"{self.config['phase']} · rank 0 · five recorded steps")
-        paths = sorted(directory.rglob("*.xplane.pb"))
+        paths = {p.resolve() for p in directory.rglob("*.xplane.pb") if p.is_file()}
         required = ["xprof_summary.json", "xprof_dashboard.png", "xprof_roofline.png", "perf_step_latency.png"]
         complete = bool(paths) and all((directory / name).is_file() for name in required)
         if self.ctx.device.type == "tpu" and not complete:
@@ -232,6 +240,10 @@ class Tracker41:
     def _publish(self, run, result, ranks):
         out = {**self.config, **_numeric(result), **ranks, "status": result["status"], "profile_url": None,
                "timings": _numeric(result.get("timings", {})), "run_url": base.Tracker._url(run)}
+        out["peak_reliable"] = all(
+            s in ("runtime_process", "xprof_lifetime") and p and c and 0 < p <= c
+            for s, p, c in zip(out["peak_scope"], out["peak_gib"], out["capacity_gib"], strict=True)
+        )
         if hasattr(self, "setup"):
             out["timings"]["setup_including_warmup"] = self.setup
         walls = [out["timings"].get(f"rank{i}_seconds") for i in range(self.ctx.world_size)]
