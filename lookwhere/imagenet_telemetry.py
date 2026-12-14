@@ -1,5 +1,6 @@
 """Rank-zero ImageNet telemetry. Disposable profiles never enter training history."""
 
+import hashlib
 import json
 import math
 import os
@@ -178,6 +179,29 @@ def _save(run, path):
         raise RuntimeError("W&B did not accept an evidence file")
 
 
+def _weights_metadata(path, step):
+    """Bind a delayed upload to the milestone descriptor, never to the rolling state."""
+    with path.open("rb") as stream:
+        sha = hashlib.file_digest(stream, "sha256").hexdigest()
+    meta = dict(step=step, sha256=sha)
+    pointer = path.with_name("latest.json")
+    if pointer.is_symlink():
+        raise ValueError("Linked recovery index")
+    if pointer.exists():
+        from tpu.rank_checkpoint import state_digest
+        index = json.loads(pointer.read_bytes())
+        if index.pop("index_sha256", None) != state_digest(index):
+            raise ValueError("Invalid milestone index")
+        item = index["milestones"][path.stem]
+        if item["sha256"] != sha or index["completed"] < step:
+            raise ValueError("Milestone checksum or step mismatch")
+        for k in ("temperature", "logit_offset"):
+            if not _number(item.get(k)):
+                raise ValueError("Missing milestone sampling parameter")
+            meta[k] = item[k]
+    return meta
+
+
 class Tracker:
     """Use one tracker per job. All ranks call profile and finish, even with W&B disabled."""
 
@@ -202,7 +226,7 @@ class Tracker:
         try:
             run = wb.init_wandb_run(
                 name=f"imagenet-{kind}", job_type="imagenet-" + ("train" if kind == "train" else "profile"),
-                device=self.ctx.device, config={**self.config, "phase": kind.removeprefix("profile-")},
+                device=self.ctx.device, config={**self.config, "phase": kind.removeprefix("profile-"), "hostname": "four-chip-v6e"},
                 tags=["lookthere", "imagenet-1k", kind],
                 run_id=run_id, resume="allow" if resume and self.mode != "offline" else None,
             )
@@ -260,10 +284,11 @@ class Tracker:
         if self.run is None:
             return
         upload = _ArtifactRun(self.run)
-        wb.log_checkpoint_artifact(upload, path, artifact_prefix="imagenet", metadata={"step": step},
+        metadata = _weights_metadata(path, step)
+        wb.log_checkpoint_artifact(upload, path, artifact_prefix="imagenet", metadata=metadata,
                                    aliases=("latest", name, f"step-{step}"))
         if ack := upload.confirmation():
-            confirmed[name] = dict(step=step, **ack)
+            confirmed[name] = dict(**metadata, **ack)
             _write(self.output / "telemetry.json", self.receipt)
         self.submitted.add(name)
 

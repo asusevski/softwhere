@@ -12,6 +12,7 @@ export PY
         benchmark all coverage e2e exp1 exp2 exp3 exp4 exp5 exp6 exp7
 
 help:
+	@echo "  ImageNet TPU pilots and W&B sweep commands are in docs/imagenet-throughput.md"
 	@echo "SoftWhere experiment & TPU runners"
 	@echo
 	@echo "Environment & verification:"
@@ -108,6 +109,26 @@ e2e: exp6 exp7
 
 benchmark:
 	uv run --no-sync lookwhere/benchmark.py $(BENCH_ARGS)
+
+# Disposable PR #41 work. Configuration stays in the environment and the study
+# directory. Keep secrets out of make's parser, shell tracing and process args.
+.PHONY: benchmark-imagenet benchmark-imagenet-smoke benchmark-imagenet-batch \
+        benchmark-imagenet-sync benchmark-imagenet-prefetch benchmark-imagenet-compile \
+        benchmark-imagenet-profile sweep-imagenet report-imagenet
+
+benchmark-imagenet:
+	uv run --env-file .env --no-sync bash tpu/throughput41.sh all --max-seconds 43200
+
+benchmark-imagenet-smoke benchmark-imagenet-batch benchmark-imagenet-sync \
+benchmark-imagenet-prefetch benchmark-imagenet-compile benchmark-imagenet-profile:
+	uv run --env-file .env --no-sync bash tpu/throughput41.sh $(@:benchmark-imagenet-%=%)
+
+sweep-imagenet:
+	uv run --env-file .env --no-sync python -m tools.imagenet_sweep41 create
+
+report-imagenet:
+	uv run --no-sync python -m tools.imagenet_report41 --root "$${STUDY41_ROOT:?Set STUDY41_ROOT}" --output "$${STUDY41_ROOT}/report" --history40 "$${HISTORY40:?Set HISTORY40}"
+	uv run --no-sync python -m tools.imagenet_observations41 --root "$${STUDY41_ROOT}"
 
 exp1:
 	./run_exp1_resolution_parity.sh

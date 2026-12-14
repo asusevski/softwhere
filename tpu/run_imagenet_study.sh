@@ -1,6 +1,36 @@
 #!/usr/bin/env bash
 # One locked workload. Keep licensed inputs and large transient caches off the output disk.
 set -euo pipefail
+
+# An absent pointer means step zero to PR40. Allow that only for a fresh train directory.
+check_train_state() (
+    local group=${1%/} train=$1/train latest=$1/train/recovery/latest.json
+    if [[ ! -d $group || ! -x $group || -L $group || -L $train || -L $train/recovery ]]; then
+        echo 'Invalid or linked ImageNet study directory' >&2
+        return 1
+    fi
+    if [[ -e $group/INTENTIONAL_PAUSE.json || -L $group/INTENTIONAL_PAUSE.json ]]; then
+        echo 'ImageNet training is intentionally paused' >&2
+        return 1
+    fi
+    [[ -e $train ]] || return 0
+    [[ -d $train && -r $train && -x $train ]] || return 1
+    shopt -s nullglob dotglob
+    local entries=("$train"/*)
+    if (( ${#entries[@]} )) && [[ -L $latest || ! -f $latest || ! -s $latest || ! -r $latest ||
+                                  $(stat -c %h -- "$latest") != 1 ]]; then
+        echo 'Existing training state requires a private, regular train/recovery/latest.json' >&2
+        return 1
+    fi
+)
+
+# Standalone read-only preflight, before environment checks, locks or writes.
+if [[ ${1:-} == --check-resume ]]; then
+    [[ $# == 2 ]] || { echo 'Usage: tpu/run_imagenet_study.sh --check-resume STUDY_DIR' >&2; exit 2; }
+    check_train_state "$2"
+    exit 0
+fi
+
 cd -- "$(dirname -- "$0")/.."
 umask 077
 source tpu/study.sh
@@ -27,6 +57,9 @@ study_check_idle
 out="personal/$WANDB_GROUP"
 scratch="/dev/shm/$WANDB_GROUP"
 [[ ! -L $out && ! -L $scratch ]]
+if [[ $mode == train ]]; then
+    check_train_state "$out"
+fi
 mkdir -p "$out" "$scratch"
 for path in "$out" "$scratch"; do
     [[ -O "$path" && $(stat -Lc %a "$path") == 700 ]]
