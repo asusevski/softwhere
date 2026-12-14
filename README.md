@@ -567,6 +567,8 @@ The released ViT-B weights, label rules and sampling choices here define a
 separate comparison. Sampled patch mIoU cannot substitute for supervised
 dense segmentation. Any `--limit` run is a smoke test.
 
+For distributed validation, see the [rank ownership and checkpoint restart study](docs/distributed-restart.md).
+
 For the smaller architecture, see the [four-chip ViT-S/14 controls and matched evaluation](docs/vits-benchmark.md#run-the-frozen-four-chip-study).
 The controls compare a regular grid with seeded random sites at K16, K72 and K128.
 The stop-gradient comparison requires a separate paired checkpoint and source outputs.
