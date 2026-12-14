@@ -572,6 +572,8 @@ For joint policy and extractor training, see the [four-weight GRPO sweep and mat
 
 The [five classifier specialization controls](docs/classifier-controls.md) isolate selector, extractor and classifier updates at λ=0.2 across two seeds.
 
+The [full ImageNet-1K training protocol](docs/imagenet-training.md) covers authorized staging, the 15 dense and 20 GRPO epochs, four-chip recovery, and validation with and without byte-identical training images.
+
 For distributed validation, see the [rank ownership and checkpoint restart study](docs/distributed-restart.md).
 
 For the smaller architecture, see the [four-chip ViT-S/14 controls and matched evaluation](docs/vits-benchmark.md#run-the-frozen-four-chip-study).

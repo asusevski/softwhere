@@ -102,6 +102,8 @@ def _progress(history, path):
         ("Validation accuracy (%)", ("val/top1_pct", "val/top5_pct")),
         ("Training rate (valid images/s)", ("train/images_per_second",)),
         ("Validation loss", ("val/ce", "val/loss")),
+        ("Validation rate (images/s)", ("val/images_per_second",)),
+        ("Disjoint validation accuracy (%)", ("val/disjoint_top1_pct", "val/disjoint_top5_pct")),
         ("GRPO reward", ("train/reward",)),
         ("Training K", ("train/keep", "train/capacity")),
         ("Validation K", ("val/mean_k", "val/mean_capacity")),
@@ -124,6 +126,8 @@ def _progress(history, path):
         if series["val/top1_pct"]:
             title += f"     •     Latest validation top-1 {series['val/top1_pct'][-1][1]:.2f}%"
         fig.suptitle(title, weight="bold")
+        if end > _PLAN["warm"]["updates"]:
+            fig.supxlabel("Global update     •     Dotted lines mark GRPO grid transitions (6, 18, 37)", fontsize=10)
         for ax, (title, keys) in zip(axes.flat, panels):
             for key, color in zip(keys, ("#155e91", "#b94717")):
                 if xy := series[key]:
@@ -144,18 +148,49 @@ def _progress(history, path):
     return True
 
 
+class _ArtifactRun:
+    """Retain the upload handle that the shared checkpoint and XProf helpers discard."""
+
+    def __init__(self, run):
+        self.run = run
+        self.pending = None
+
+    def __getattr__(self, name):
+        return getattr(self.run, name)
+
+    def log_artifact(self, *args, **kwargs):
+        self.pending = self.run.log_artifact(*args, **kwargs)
+        return self.pending
+
+    def confirmation(self):
+        if self.settings.mode != "online":
+            return None
+        if self.pending is None:
+            raise RuntimeError("Missing W&B artifact submission")
+        saved = self.pending.wait(timeout=600)
+        if saved is None or saved.state != "COMMITTED" or not saved.id or not saved.url:
+            raise RuntimeError("W&B artifact was not committed")
+        return dict(id=saved.id, url=saved.url)
+
+
+def _save(run, path):
+    if not run.save(str(path), base_path=str(path.parent), policy="now", glob=False):
+        raise RuntimeError("W&B did not accept an evidence file")
+
+
 class Tracker:
     """Use one tracker per job. All ranks call profile and finish, even with W&B disabled."""
 
     def __init__(self, output: Path, config: dict, ctx, *, enabled=True):
         self.output, self.ctx = Path(output), ctx
         self.config = _config(config)
-        self.enabled = enabled and os.getenv("WANDB_MODE", "").strip().lower() != "disabled"
+        self.mode = os.getenv("WANDB_MODE", "").strip().lower() if enabled else "disabled"
+        self.enabled = self.mode != "disabled"
         self.history = None
         self.run = None
         self.training = self.profiled = self.closed = False
         self.last_step = -1
-        self.logged_milestones = set()
+        self.submitted = set()
 
     def _open(self, kind, run_id, resume=False):
         if not self.enabled:
@@ -169,7 +204,7 @@ class Tracker:
                 name=f"imagenet-{kind}", job_type="imagenet-" + ("train" if kind == "train" else "profile"),
                 device=self.ctx.device, config={**self.config, "phase": kind.removeprefix("profile-")},
                 tags=["lookthere", "imagenet-1k", kind],
-                run_id=run_id, resume="allow" if resume and os.getenv("WANDB_MODE") != "offline" else None,
+                run_id=run_id, resume="allow" if resume and self.mode != "offline" else None,
             )
         finally:
             sys.argv = argv
@@ -178,7 +213,14 @@ class Tracker:
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
-        return run if wb.is_wandb_active(run) else None
+        if not wb.is_wandb_active(run):
+            raise RuntimeError("Missing active W&B run")
+        mode = run.settings.mode
+        if (run.id != run_id or mode not in {"offline", "online"} or (self.mode and mode != self.mode)
+                or (mode == "online" and not run.url)):
+            run.finish(exit_code=1)
+            raise RuntimeError("Unexpected W&B run identity, mode or URL")
+        return run
 
     @staticmethod
     def _url(run):
@@ -191,16 +233,39 @@ class Tracker:
         self.output.mkdir(parents=True, exist_ok=True)
         history = _read_history(self.output / "history.ndjson")
         path = self.output / "telemetry.json"
-        run_id = json.loads(path.read_text())["run_id"] if path.exists() else uuid4().hex[:12]
+        prior = json.loads(path.read_text()) if path.exists() else {}
+        run_id = prior["run_id"] if prior else uuid4().hex[:12]
         if not re.fullmatch("[0-9a-f]{12}", run_id):
             raise ValueError("Invalid training receipt ID")
         self.run = self._open("train", run_id, resume=path.exists())
-        self.receipt = dict(run_id=run_id, wandb_url=self._url(self.run), success=None)
+        url = self._url(self.run)
+        confirmed = prior.get("confirmed_milestones", {}) if url and prior.get("wandb_url") == url else {}
+        self.receipt = dict(run_id=run_id, wandb_url=url, success=None, confirmed_milestones=confirmed,
+                            wandb_mode=self.run.settings.mode if self.run is not None else "disabled")
         _write(path, self.receipt)
         self.history = history
         if self.run is not None:
             for prefix in ("val", "timing", "checkpoint"):
                 self.run.define_metric(prefix + "/*", step_metric="train/step")
+
+    def _milestone(self, step):
+        name = _MILESTONES[step]
+        confirmed = self.receipt["confirmed_milestones"]
+        prior = confirmed.get(name, {})
+        if name in self.submitted or (prior.get("step") == step and prior.get("id") and prior.get("url")):
+            return
+        path = self.output / "recovery" / f"{name}.pt"
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+            raise ValueError("Expected committed warmup or final ImageNet weights")
+        if self.run is None:
+            return
+        upload = _ArtifactRun(self.run)
+        wb.log_checkpoint_artifact(upload, path, artifact_prefix="imagenet", metadata={"step": step},
+                                   aliases=("latest", name, f"step-{step}"))
+        if ack := upload.confirmation():
+            confirmed[name] = dict(step=step, **ack)
+            _write(self.output / "telemetry.json", self.receipt)
+        self.submitted.add(name)
 
     def log(self, step: int, metrics: dict):
         """Append scalars. Log checkpoint/milestone = warmup or final after the matching save."""
@@ -217,19 +282,18 @@ class Tracker:
         if milestone or checkpoint is not None:
             name = _MILESTONES.get(step)
             expected = self.output / "recovery" / f"{name}.pt"
-            if (not name or milestone not in (True, name) or (checkpoint is not None and Path(checkpoint) != expected)
-                    or expected.parent.is_symlink() or expected.is_symlink() or not expected.is_file()):
+            if not name or milestone not in (True, name) or (checkpoint is not None and Path(checkpoint) != expected):
                 raise ValueError("Expected committed warmup or final ImageNet weights")
-            checkpoint = expected
             values["checkpoint/milestone"] = name
         if "step" in values or "train/step" in values:
             raise ValueError("Pass the global update as step")
         row = {"step": step, **values}
         _validate(row)
-        if self.history is None:
+        starting = self.history is None
+        if starting:
             self._start_training()
         self.last_step = step
-        duplicate = (self.history and step == next(reversed(self.history))
+        duplicate = (bool(self.history) and step == next(reversed(self.history))
                      and row.items() <= self.history[step].items())
         if not duplicate:
             with (self.output / "history.ndjson").open("ab") as f:
@@ -237,14 +301,16 @@ class Tracker:
                 f.flush()
                 os.fsync(f.fileno())
             _merge(self.history, row)
-        if self.run is not None:
-            if not duplicate:
+            if self.run is not None:
                 self.run.log({"train/step": step, **values})
-            # A previous process may have stopped between fsync and upload.
-            if checkpoint is not None and step not in self.logged_milestones:
-                wb.log_checkpoint_artifact(self.run, checkpoint, artifact_prefix="imagenet",
-                                           metadata={"step": step}, aliases=("latest", f"step-{step}"))
-                self.logged_milestones.add(step)
+        # The journal can be durable before the upload. A restored update may
+        # already be beyond the milestone and never emit its event again.
+        if starting:
+            for boundary, name in _MILESTONES.items():
+                if boundary <= step and (self.output / "recovery" / f"{name}.pt").is_file():
+                    self._milestone(boundary)
+        if milestone:
+            self._milestone(step)
 
     def profile(self, phase: str, callback):
         """Call callback(i) for i=0..7 on every rank using disposable model and optimizer state."""
@@ -277,22 +343,24 @@ class Tracker:
         run = self._open("profile-" + phase, run_id)
         success = False
         try:
-            metrics = capture.log_to_wandb(run, perf_tracker=perf, title=f"{phase} • disposable rank 0")
+            upload = _ArtifactRun(run) if run is not None else None
+            metrics = capture.log_to_wandb(upload, perf_tracker=perf, title=f"{phase} • disposable rank 0")
             pngs = sorted(p.name for p in directory.glob("*.png"))
             captured = (directory / "xprof_summary.json").is_file() and any(directory.rglob("*.xplane.pb"))
-            receipt = dict(phase=phase, run_id=run_id, wandb_url=self._url(run), rank=0, batch_per_rank=batch,
-                           timing_scope="disposable rank 0, synchronized local images/s",
-                           warmup_steps=3, active_steps=5, disposable=True, xprof=captured, pngs=pngs,
-                           metrics={k: v for k, v in metrics.items() if _number(v)})
-            if captured and run is not None and wb._env_flag("WANDB_LOG_XPROF_ARTIFACT", True):
-                receipt["artifact"] = f"xprof-{run.id}"
-            _write(directory / "receipt.json", receipt)
-            if run is not None:
-                for name in ["receipt.json", *pngs] + (["xprof_summary.json"] if captured else []):
-                    run.save(str(directory / name), base_path=str(directory), policy="now")
             required = {"xprof_dashboard.png", "xprof_roofline.png", "perf_step_latency.png"}
             if ctx.device.type == "tpu" and (not captured or not required.issubset(pngs)):
                 raise RuntimeError("Incomplete rank-zero TPU XProf evidence")
+            receipt = dict(phase=phase, run_id=run_id, wandb_url=self._url(run), rank=0, batch_per_rank=batch,
+                           wandb_mode=run.settings.mode if run is not None else "disabled",
+                           timing_scope="disposable rank 0, synchronized local images/s",
+                           warmup_steps=3, active_steps=5, disposable=True, xprof=captured, pngs=pngs,
+                           metrics={k: v for k, v in metrics.items() if _number(v)})
+            if captured and upload is not None and (ack := upload.confirmation()):
+                receipt.update(artifact=f"xprof-{run.id}", artifact_id=ack["id"], artifact_url=ack["url"])
+            _write(directory / "receipt.json", receipt)
+            if run is not None:
+                for name in ["receipt.json", *pngs] + (["xprof_summary.json"] if captured else []):
+                    _save(run, directory / name)
             success = True
             return receipt
         finally:
@@ -310,11 +378,11 @@ class Tracker:
         ready = _progress(self.history, chart)
         _write(path, {**self.receipt, "success": success, "summary": summary})
         if self.run is not None:
-            self.run.summary.update(summary)
             if ready:
                 self.run.log({"charts/progress": wb.wandb.Image(str(chart))})
             for file in [path, self.output / "history.ndjson"] + ([chart] if ready else []):
-                self.run.save(str(file), base_path=str(self.output), policy="now")
+                _save(self.run, file)
+            self.run.summary.update(summary)
 
     def finish(self, success: bool):
         """Flush and tear down the service before distributed workers leave the slice."""
@@ -323,15 +391,20 @@ class Tracker:
         self.closed = True
         done = False
         try:
-            if self.history:
-                self._summarize(success)
-            done = success
-        finally:
             try:
+                if self.history:
+                    self._summarize(success)
+                done = success
+            finally:
                 if self.run is not None:
                     self.run.finish(exit_code=0 if done else 1)
-            finally:
-                if done and self.ctx.enabled:
-                    wb.finish_distributed_run(self.ctx)
-                elif self.ctx.is_main and self.enabled:
-                    wb.wandb.teardown()
+        except BaseException:
+            done = False
+            if self.history:
+                _write(self.output / "telemetry.json", {**self.receipt, "success": False})
+            raise
+        finally:
+            if done and self.ctx.enabled:
+                wb.finish_distributed_run(self.ctx)
+            elif self.ctx.is_main and self.enabled:
+                wb.wandb.teardown()
