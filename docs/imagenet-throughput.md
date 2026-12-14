@@ -1,0 +1,26 @@
+# ImageNet throughput and optimizer pilot
+
+Experiment 2 of the SoftWhere TextAware proposal. Frozen before timing trials on the existing four-chip v6e. The [parent study](imagenet-training.md) was interrupted for cost and speed investigation. This is a separate set of disposable runs. The original 35-epoch comparison remains open.
+
+## Performance decisions
+
+Use the pinned ImageNet-1K source, DINOv2 ViT-B/14 with registers, 518 pixels, seed 42, FP32 transport, BF16 extractor autocast and the parent's reference optimizer. Start from the same pretrained weights and fresh heads. Keep selector decisions at eight draws, target keep 0.1 and sparsity penalty 0.2. Exercise dense and GRPO grids 6, 6+18 and 6+18+37 independently. Treat GRPO rates at initialization as timing pilots. Record the realized selection and packing lengths.
+
+1. Verify recovery from a private copy, regular batches, masked tail ranks, finite losses and identical dense gradients and optimizer state when using the scheduled valid count.
+2. Compare that change alone at 16 inputs per rank. Screen 16, 24, 32, 40, 48 in ascending order per phase. Stop scaling on OOM, invalid counts, nonfinite results or less than 10% peak headroom on any device. Require reliable high-water marks on all four chips. Report unavailable metrics as missing.
+3. Test prefetch, compiled regions, BF16 transport, deferred statistics, device packing and a compatible combination separately. Record failures and unsupported paths. Never infer asynchronous overlap from an API flag alone.
+4. Freeze the best safe challenger per phase by screening throughput. Confirm against the reference over six disjoint paired windows of 7,680 valid input images per arm, alternating AB and BA. Reset weights and optimizer after warmup, match rows and augmentations within pairs. Measure 4-rank valid images divided by the slowest synchronized wall time, including input and optimizer work. Report startup, compile, validation, saving and separate XProf capture times independently. Require a gain greater than 5% in **every** pair to recommend a change. Report all ratios and uncertainty. Retain the reference if the gate fails. A batch change alters the number of updates and cannot establish quality parity.
+
+Record all-rank HBM and available utilization. Keep at least 10 GiB free on scratch and persistent storage. Profile reference and selected settings separately with three warmups and five recorded steps. Identify partial traces and distinguish periodic observations from allocation peaks.
+
+## W&B pilot
+
+One sweep agent owns one four-chip workload at a time. Stop within four hours of sweep admission including cold start and confirmation. Keep the systems winner fixed. Use six fresh seed-42 fits on identical 61,440 valid training rows. Cross extractor peak learning rates 2.5e-5, 5e-5, 1e-4 with AdamW decay 0.01 and 0.02. H3 is 5e-5 with decay 0.01. Use 10% warmup, cosine decay to 1e-6, and trunk clipping at 1. The pilot tunes the dense recipe only.
+
+Keep official validation out of selection. From train, reserve five eligible examples per class for tuning and another five per class for confirmation. Exclude all possible parent exposures from the holdouts using a conservative seed-42 prefix, and exclude exact-byte overlaps across partitions. Publish counts and hashes only. Fail closed on insufficient coverage.
+
+Rank non-H3 candidates by tuning cross-entropy, then top-1 and throughput. Compare the best eligible challenger with H3 on identical fresh starts for 245,760 training examples each and the independent 5,000-image confirmation set. Use 20,000 paired image bootstrap resamples with seed 42. Require lower tuning CE, confirmation top-1 lower 95% bound at least −0.5 percentage points versus H3, adequate device headroom, finite stable training and competitive throughput (within 5% of H3). Prefer lower confirmation CE, then higher accuracy and throughput. Keep H3 if unsupported. Mark truncated, incomparable or incomplete trials inconclusive. No automatic full fit.
+
+## Reporting
+
+Report phase rates, failure and retry counts, per-chip peaks, duty, timing, cold overhead, measured versus projected costs and the remaining host lifetime. Compare continuation and fresh schedules using exact valid-image exposure by grid and separately itemized contingencies. Keep traces and figures in W&B and the PR conversation. Preserve the original study group and all data privately. Do not use licensed images in published artifacts.
