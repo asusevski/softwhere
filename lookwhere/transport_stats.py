@@ -1,6 +1,7 @@
 """Offline AB/BA check of FP32 versus uint8 input transport on one four-chip host."""
 
 import argparse
+from datetime import datetime
 import json
 import math
 from pathlib import Path
@@ -13,6 +14,7 @@ else:
 
 
 _ORDER = ("a1", "b1", "b2", "a2")
+_ORDERS = {"abba": _ORDER, "baab": ("b1", "a1", "a2", "b2")}
 _SIZES = {"imagenette": 3925, "ade": 2000}
 _TRANSPORT = {"a": ("fp32", 4), "b": ("uint8", 1)}
 _PARITY = ("history", "imagenette", "ade", "summary")
@@ -106,12 +108,15 @@ def _contrast(images, a, b):
     }
 
 
-def _compare(runs, reference):
+def _compare(runs, reference, order):
+    if order not in _ORDERS:
+        raise ValueError("order must be abba or baab")
+    planned = _ORDERS[order]
     if not isinstance(runs, dict) or set(runs) != set(_ORDER):
         raise ValueError("expected exactly a1, b1, b2, a2")
     expected = _reference(reference)
     times, cold, failures = {}, {}, []
-    for name in _ORDER:
+    for name in planned:
         run = runs[name]
         transport, width = _TRANSPORT[name[0]]
         config = dict(reference["config"], transport=transport, repeat=int(name[1]), warmup_steps=3,
@@ -132,7 +137,9 @@ def _compare(runs, reference):
 
     sizes = dict(combined=sum(_SIZES.values()), **_SIZES)
     pairs, totals, spread = {}, {}, {}
-    for label, a, b in (("ab", "a1", "b1"), ("ba", "a2", "b2")):
+    # Order labels follow the queue, but uint8 is always the candidate.
+    for repeat, label in enumerate((order[:2], order[2:]), 1):
+        a, b = f"a{repeat}", f"b{repeat}"
         pairs[label] = {s: _contrast(n, times[a][s], times[b][s]) for s, n in sizes.items()}
     for split, n in sizes.items():
         # Equal-work repeats: aggregate by total seconds. Also show the
@@ -147,11 +154,11 @@ def _compare(runs, reference):
     return {
         "status": status, "parity": not failures, "parity_failures": failures, "nonpositive": failed,
         "primary": "combined", "pairs": pairs, "totals": totals, "spread": spread,
-        "first_batch_seconds": cold, "planned_order": list(_ORDER),
+        "first_batch_seconds": cold, "planned_order": list(planned),
     }
 
 
-def compare(runs: dict, reference: dict) -> dict:
+def compare(runs: dict, reference: dict, *, order: str = "abba") -> dict:
     """Compare uint8 against FP32. Only positive gains in both orders on both
     splits and the combined workload with exact output parity pass this pilot.
 
@@ -160,7 +167,7 @@ def compare(runs: dict, reference: dict) -> dict:
     times. Spread describes just two paired speedups on the measured host.
     """
     try:
-        report = _compare(runs, reference)
+        report = _compare(runs, reference, order)
         _canonical(report)
         return report
     except KeyError as exc:
@@ -169,14 +176,41 @@ def compare(runs: dict, reference: dict) -> dict:
         raise ValueError("invalid transport record") from exc
 
 
+def _check_queue(path: Path, order: str) -> None:
+    """Check four role lines bracketed by five C-locale date -u timestamps."""
+    if not path.is_file():
+        raise ValueError("expected a queue log file")
+    lines = path.read_text().splitlines()
+    if len(lines) != 9 or tuple(lines[1::2]) != _ORDERS[order]:
+        raise ValueError("queue log must contain nine lines in the requested order")
+    previous = None
+    for line in lines[::2]:
+        try:
+            stamp = datetime.strptime(line, "%a %b %d %H:%M:%S UTC %Y")
+        except ValueError:
+            raise ValueError("invalid UTC queue date") from None
+        # strptime alone ignores a weekday that disagrees with the date.
+        if stamp.strftime("%a %b %e %H:%M:%S UTC %Y") != line:
+            raise ValueError("invalid UTC queue date")
+        if previous is not None and stamp <= previous:
+            raise ValueError("queue timestamps must strictly increase")
+        previous = stamp
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="Directory containing a1, b1, b2 and a2")
     parser.add_argument("--reference", type=Path, required=True, help="Original transition metrics.json")
+    parser.add_argument("--order", choices=_ORDERS, default="abba", help="Launch order (default: abba)")
+    parser.add_argument("--queue-log", type=Path, help="UTC date and role log (required for baab)")
     args = parser.parse_args()
+    if args.order == "baab" and args.queue_log is None:
+        parser.error("--order baab requires --queue-log")
     try:
-        runs = {name: json.loads((args.root / name / "metrics.json").read_text()) for name in _ORDER}
-        report = compare(runs, json.loads(args.reference.read_text()))
+        if args.queue_log is not None:
+            _check_queue(args.queue_log, args.order)
+        runs = {name: json.loads((args.root / name / "metrics.json").read_text()) for name in _ORDERS[args.order]}
+        report = compare(runs, json.loads(args.reference.read_text()), order=args.order)
     except OSError:
         parser.error("could not read the reference or all four run files")
     except ValueError as exc:

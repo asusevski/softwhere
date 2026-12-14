@@ -164,3 +164,72 @@ def test_cli_prints_json_and_blocks_failed_parity(evidence, tmp_path, monkeypatc
         stats.main()
     assert exc.value.code == 1
     assert json.loads(capsys.readouterr().out)["status"] == "parity_failed"
+
+
+def test_baab_follows_repeat_labels_without_inverting_gain(evidence):
+    default = stats.compare(*evidence)
+    assert stats.compare(*evidence, order="abba") == default
+    reverse = stats.compare(*evidence, order="baab")
+    assert reverse["planned_order"] == ["b1", "a1", "a2", "b2"]
+    assert list(reverse["pairs"]) == ["ba", "ab"]
+    assert reverse["pairs"] == {"ba": default["pairs"]["ab"], "ab": default["pairs"]["ba"]}
+    for key in ("status", "totals", "spread"):
+        assert reverse[key] == default[key]
+    _timings(evidence[0]["b1"], 10, 8)
+    assert stats.compare(*evidence, order="baab")["nonpositive"] == ["ba.ade"]
+    with pytest.raises(ValueError, match="order"):
+        stats.compare(*evidence, order="aabb")
+
+
+_QUEUE = """Sat Dec 12 23:59:00 UTC 2026
+b1
+Sun Dec 13 00:00:00 UTC 2026
+a1
+Sun Dec 13 00:01:00 UTC 2026
+a2
+Sun Dec 13 00:02:00 UTC 2026
+b2
+Sun Dec 13 00:03:00 UTC 2026
+"""
+
+
+def test_baab_cli_requires_matching_queue(evidence, tmp_path, monkeypatch, capsys):
+    runs, ref = evidence
+    path = tmp_path / "reference.json"
+    path.write_text(json.dumps(ref))
+    for key, run in runs.items():
+        (tmp_path / key).mkdir()
+        (tmp_path / key / "metrics.json").write_text(json.dumps(run))
+    args = ["transport_stats.py", str(tmp_path), "--reference", str(path), "--order", "baab"]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as exc:
+        stats.main()
+    assert exc.value.code == 2 and "--queue-log" in capsys.readouterr().err
+    log = tmp_path / "queue.log"
+    args.extend(["--queue-log", str(log)])
+    with pytest.raises(SystemExit) as exc:
+        stats.main()
+    assert exc.value.code == 2
+    log.write_text(_QUEUE)
+    stats.main()
+    assert json.loads(capsys.readouterr().out) == stats.compare(runs, ref, order="baab")
+    with pytest.raises(ValueError, match="order"):
+        stats._check_queue(log, "abba")
+    lines = _QUEUE.splitlines()
+    lines[1::2] = ["a1", "b1", "b2", "a2"]
+    log.write_text("\n".join(lines))
+    stats._check_queue(log, "abba")
+
+
+@pytest.mark.parametrize("bad", [
+    _QUEUE.replace("b1", "a1"), _QUEUE.replace("a2", "b2"), _QUEUE + "extra\n",
+    "\n".join(_QUEUE.splitlines()[:-1]), _QUEUE.replace("00:03:00", "00:01:55"),
+    _QUEUE.replace("00:02:00", "00:01:00"), _QUEUE.replace("UTC", "PST"),
+    _QUEUE.replace("Sun Dec 13", "Mon Dec 13"), _QUEUE.replace("Dec 13", "Feb 31"),
+    _QUEUE.replace("00:01:00", "25:19:23"),
+])
+def test_bad_queue_rejected(tmp_path, bad):
+    log = tmp_path / "queue.log"
+    log.write_text(bad)
+    with pytest.raises(ValueError, match="queue"):
+        stats._check_queue(log, "baab")
