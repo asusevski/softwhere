@@ -18,6 +18,7 @@ import math
 import os
 import random
 import time
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,13 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
 from tokenlearner import TokenLearnerViT
+from tokenlearner.checkpoint import (
+    TrainingImages,
+    TrainingSampler,
+    capture_rng,
+    restore_rng,
+    resume_step,
+)
 from tokenlearner.device import (
     all_reduce_sum,
     amp_autocast,
@@ -43,6 +51,7 @@ from tokenlearner.device import (
     seed_all,
 )
 from tokenlearner.xprof_wandb import (
+    finish_distributed_run,
     is_wandb_active,
     make_step_tracker,
     make_wandb_settings,
@@ -114,14 +123,10 @@ def build_loaders(
     )
 
     root = data_cfg["root"]
-    train_ds = datasets.ImageFolder(os.path.join(root, data_cfg["train_split"]), train_tf)
+    train_ds = TrainingImages(os.path.join(root, data_cfg["train_split"]), train_tf)
     val_ds = datasets.ImageFolder(os.path.join(root, data_cfg["val_split"]), val_tf)
 
-    train_sampler = (
-        DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True, seed=seed)
-        if distributed
-        else None
-    )
+    train_sampler = TrainingSampler(train_ds, num_replicas=world_size, rank=rank, seed=seed)
     val_sampler = (
         DistributedSampler(val_ds, num_replicas=world_size, rank=rank, shuffle=False)
         if distributed
@@ -133,7 +138,6 @@ def build_loaders(
     train_loader = DataLoader(
         train_ds,
         batch_size=train_cfg["batch_size"],
-        shuffle=train_sampler is None,
         sampler=train_sampler,
         num_workers=data_cfg["num_workers"],
         pin_memory=pin_memory,
@@ -198,6 +202,11 @@ def evaluate(
 ) -> float:
     model.eval()
     non_blocking = device.type == "cuda"
+    # Keep equal forward counts on all ranks but exclude sampler padding.
+    sampler = loader.sampler
+    valid_count = len(loader.dataset)
+    if isinstance(sampler, DistributedSampler):
+        valid_count = len(range(sampler.rank, valid_count, sampler.num_replicas))
     correct = 0
     total = 0
     for images, targets in loader:
@@ -205,11 +214,12 @@ def evaluate(
         targets = targets.to(device, non_blocking=non_blocking)
         with amp_autocast(device, enabled=mixed_precision):
             logits = model(images)
-        correct += int((logits.argmax(dim=-1) == targets).sum().item())
-        total += int(targets.size(0))
+        n = min(targets.size(0), valid_count - total)
+        correct += int((logits[:n].argmax(dim=-1) == targets[:n]).sum().item())
+        total += n
 
     # SPMD-safe reduction across distributed ranks (no-op for single process).
-    stats = torch.tensor([correct, total], dtype=torch.float64, device=device)
+    stats = torch.tensor([correct, total], dtype=torch.int32, device=device)
     all_reduce_sum(stats)
     return float(stats[0].item() / max(1.0, stats[1].item()))
 
@@ -237,7 +247,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("--output", default="runs/exp")
-    parser.add_argument("--resume", default=None)
+    parser.add_argument("--resume", help="continue from an optimizer-step checkpoint (last.pt)")
     parser.add_argument("--run-name", default=None, help="wandb run name (defaults to output dir basename)")
     parser.add_argument("--device", default=None, help="optional backend/device override (default: softwhere_config.py)")
     parser.add_argument("--compile", action="store_true", help="compile model with torch.compile (backend='tpu' on TPU)")
@@ -275,17 +285,10 @@ def main() -> None:
         lr_schedule = train_cfg.get("lr_schedule", "linear")
         num_classes = cfg["model"]["num_classes"]
 
-        start_epoch = 0
-        resume_step = None
-        resume_run_id = None
-        resume_optim_state = None
+        checkpoint = {}
         if args.resume:
-            ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
-            raw_model.load_state_dict(ckpt["model"])
-            resume_optim_state = ckpt.get("optim")
-            start_epoch = ckpt["epoch"] + 1
-            resume_step = ckpt.get("global_step")
-            resume_run_id = ckpt.get("wandb_run_id")
+            checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
+            raw_model.load_state_dict(checkpoint.pop("model"))
 
         model: nn.Module = raw_model
         if dist_ctx.enabled:
@@ -302,10 +305,12 @@ def main() -> None:
             betas=tuple(train_cfg["betas"]),
             weight_decay=train_cfg["weight_decay"],
         )
-        if resume_optim_state is not None:
-            optimizer.load_state_dict(resume_optim_state)
+        if "optim" in checkpoint:
+            optimizer.load_state_dict(checkpoint.pop("optim"))
 
         scaler = make_grad_scaler(device, enabled=mixed_precision)
+        if checkpoint.get("scaler") and scaler.is_enabled():
+            scaler.load_state_dict(checkpoint["scaler"])
 
         accum_steps = max(1, int(train_cfg.get("grad_accum_steps", 1)))
         eval_steps = int(train_cfg.get("eval_steps") or 0)
@@ -313,7 +318,22 @@ def main() -> None:
 
         epochs = train_cfg["epochs"]
         steps_per_epoch = len(train_loader) // accum_steps
+        if steps_per_epoch == 0:
+            raise ValueError("training set is too small for one global optimizer step")
         total_steps = epochs * steps_per_epoch
+        cfg.update(world_size=dist_ctx.world_size, distributed_backend=dist_ctx.backend,
+                   global_batch_size=train_cfg["batch_size"] * accum_steps * dist_ctx.world_size,
+                   train_images=len(train_loader.dataset), val_images=len(val_loader.dataset),
+                   steps_per_epoch=steps_per_epoch)
+        first_step = resume_step(checkpoint, cfg, steps_per_epoch) if args.resume else 0
+        start_epoch, completed_in_epoch = divmod(first_step, steps_per_epoch)
+        if first_step == total_steps:
+            if dist_ctx.is_main:
+                print(f"Training already complete at step {first_step}")
+            return
+        if args.resume and dist_ctx.is_main:
+            print(f"Resuming at epoch {start_epoch}, step {first_step}, "
+                  f"skipping {completed_in_epoch * accum_steps} completed batches per rank")
         if train_cfg.get("warmup_steps") is not None:
             warmup_steps = int(train_cfg["warmup_steps"])
         elif train_cfg.get("warmup_fraction") is not None:
@@ -327,7 +347,7 @@ def main() -> None:
         non_blocking = device.type == "cuda"
 
         wandb_ctx = (
-            init_wandb(cfg, run_name, resume_run_id)
+            init_wandb(cfg, run_name, checkpoint.get("wandb_run_id"))
             if dist_ctx.is_main
             else contextlib.nullcontext(None)
         )
@@ -336,34 +356,40 @@ def main() -> None:
             if dist_ctx.is_main and run is not None and wandb_cfg.get("watch_model"):
                 wandb.watch(raw_model, log="all", log_freq=max(log_freq, 100))
 
-            best_acc = 0.0
-            last_acc = 0.0
-            lr = train_cfg["base_lr"]
-            global_step = resume_step if resume_step is not None else start_epoch * steps_per_epoch
+            best_acc = checkpoint.get("best_acc", 0.0)
+            last_acc = checkpoint.get("last_acc", 0.0)
+            lr = optimizer.param_groups[0]["lr"]
+            global_step = first_step
 
             def evaluate_and_log(step: int, epoch: int) -> float:
                 nonlocal best_acc, last_acc
                 last_acc = evaluate(model, val_loader, device, mixed_precision=mixed_precision)
                 model.train()
-                if dist_ctx.is_main and run is not None:
-                    wandb.log({"val/top1": last_acc, "epoch": epoch}, step=step)
-                    if last_acc > best_acc:
-                        best_acc = last_acc
+                improved = last_acc > best_acc
+                best_acc = max(best_acc, last_acc)
+                if dist_ctx.is_main and is_wandb_active(run):
+                    wandb.log({"val/top1": last_acc, "epoch": epoch, "train/step": step})
+                    if improved:
                         run.summary["val/best_top1"] = best_acc
                         run.summary["val/best_epoch"] = epoch
                 return last_acc
 
             def save_checkpoint(epoch: int, step: int) -> None:
+                rng = capture_rng(dist_ctx)
                 if not dist_ctx.is_main:
                     return
                 save_checkpoint_cpu(
                     {
                         "model": raw_model.state_dict(),
                         "optim": optimizer.state_dict(),
+                        "scaler": scaler.state_dict(),
+                        "rng": rng,
+                        "best_acc": best_acc,
+                        "last_acc": last_acc,
                         "epoch": epoch,
                         "global_step": step,
                         "cfg": cfg,
-                        "wandb_run_id": run.id if run is not None else None,
+                        "wandb_run_id": run.id if is_wandb_active(run) else checkpoint.get("wandb_run_id"),
                     },
                     out_dir / "last.pt",
                 )
@@ -374,23 +400,27 @@ def main() -> None:
             with make_xprof_capture(
                 device=device,
                 run_name=run_name,
-                total_steps=max(1, steps_per_epoch),
+                total_steps=steps_per_epoch - completed_in_epoch,
                 enabled=xprof_enabled,
                 profile_dir=out_dir / "xprof",
             ) as xprof:
+                restore_rng(dist_ctx, checkpoint.get("rng"))
                 for epoch in range(start_epoch, epochs):
-                    if isinstance(train_loader.sampler, DistributedSampler):
-                        train_loader.sampler.set_epoch(epoch)
+                    skipped = completed_in_epoch if epoch == start_epoch else 0
+                    skipped_images = skipped * accum_steps * train_cfg["batch_size"]
+                    train_loader.sampler.set_position(epoch, skipped_images)
                     model.train()
                     t0 = time.time()
                     optimizer.zero_grad(set_to_none=True)
                     running_loss = 0.0
                     micro = 0
-                    for images, targets in train_loader:
+                    # Only full accumulation groups can produce an optimizer update.
+                    remaining = (steps_per_epoch - skipped) * accum_steps
+                    for images, targets in islice(train_loader, remaining):
                         if micro % accum_steps == 0:
                             tracker.start_step()
                         with xprof.step_context(
-                            global_step if (epoch == start_epoch and micro % accum_steps == 0) else -1,
+                            global_step - first_step if (epoch == start_epoch and micro % accum_steps == 0) else -1,
                             label="otl_train_step",
                         ):
                             images = images.to(device, non_blocking=non_blocking)
@@ -404,7 +434,7 @@ def main() -> None:
                                 )
 
                             scaler.scale(loss).backward()
-                            running_loss += loss.detach().float().item()
+                            running_loss = running_loss + loss.detach().float()
                             micro += 1
                             if micro % accum_steps != 0:
                                 continue
@@ -427,17 +457,18 @@ def main() -> None:
                             scaler.update()
                             optimizer.zero_grad(set_to_none=True)
 
-                        is_log = global_step % log_freq == 0
+                        is_log = log_freq > 0 and global_step % log_freq == 0
                         step_perf = tracker.end_step(
                             global_step,
                             train_cfg["batch_size"] * accum_steps * dist_ctx.world_size,
                             force_sync=is_log,
                         )
-                        if dist_ctx.is_main and is_wandb_active(run) and is_log:
-                            wandb.log(
-                                {"train/loss": running_loss, "train/lr": lr, "epoch": epoch, **step_perf},
-                                step=global_step,
-                            )
+                        if is_log:
+                            mean_loss = all_reduce_sum(running_loss) / dist_ctx.world_size
+                            if dist_ctx.is_main and is_wandb_active(run):
+                                # XProf logs additional rows. Use a separate optimizer step axis.
+                                wandb.log({"train/loss": mean_loss.item(), "train/lr": lr,
+                                           "epoch": epoch, "train/step": global_step, **step_perf})
                         running_loss = 0.0
                         global_step += 1
 
@@ -445,7 +476,7 @@ def main() -> None:
                             acc = evaluate_and_log(global_step, epoch)
                             if dist_ctx.is_main:
                                 print(f"step {global_step:7d}  lr {lr:.2e}  val_top1 {acc:.4f}")
-                        if checkpoint_steps and global_step % checkpoint_steps == 0:
+                        if checkpoint_steps and global_step % checkpoint_steps == 0 and micro < remaining:
                             save_checkpoint(epoch, global_step)
 
                     if epoch == start_epoch and dist_ctx.is_main and not xprof_logged:
@@ -453,19 +484,19 @@ def main() -> None:
                         xprof_logged = True
 
                     epoch_time = time.time() - t0
-                    acc = last_acc if eval_steps else evaluate_and_log(global_step, epoch)
+                    # Include final validation in a checkpoint taken at the epoch boundary.
+                    if not eval_steps or (global_step == total_steps and global_step % eval_steps):
+                        evaluate_and_log(global_step, epoch)
+                    acc = last_acc
                     if dist_ctx.is_main:
                         print(
                             f"epoch {epoch:3d}  lr {lr:.2e}  val_top1 {acc:.4f}  time {epoch_time:.1f}s"
                         )
                         if is_wandb_active(run):
-                            wandb.log({"epoch": epoch, "epoch_time_s": epoch_time}, step=global_step)
-                    if not checkpoint_steps:
+                            wandb.log({"epoch": epoch, "epoch_time_s": epoch_time, "train/step": global_step})
+                    if (not checkpoint_steps or global_step % checkpoint_steps == 0
+                            or global_step == total_steps):
                         save_checkpoint(epoch, global_step)
-
-            evaluate_and_log(global_step, epochs - 1)
-            save_checkpoint(epochs - 1, global_step)
-            acc = last_acc
 
             if dist_ctx.is_main and run is not None and log_model:
                 art = wandb.Artifact(
@@ -475,6 +506,7 @@ def main() -> None:
                 )
                 art.add_file(str(out_dir / "last.pt"))
                 run.log_artifact(art, aliases=["latest"])
+        finish_distributed_run(dist_ctx)
     finally:
         cleanup_distributed()
 

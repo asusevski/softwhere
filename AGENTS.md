@@ -40,6 +40,7 @@ When writing or editing PyTorch code in `lookwhere/` or `Open-TokenLearner/`:
 
 ## GCP TPU v6e (`europe-west4-a`) Operations
 
+- Before each new **FLEX_START** request, including replacements and MIGs, ask the user for the maximum runtime in hours unless they supplied it for this launch. Pass that value explicitly with `--max-run-duration`. Never reuse a previous duration or replace a VM to extend its runtime without approval.
 - Start development and smoke tests on **Spot** (`ct6e-standard-1t`, then `ct6e-standard-4t`); run multi-day training on **FLEX_START** (`ct6e-standard-4t`, up to `168h`).
 - Always pass `--boot-disk-size=100GB` and persist datasets, caches, and checkpoints on a `hyperdisk-balanced` (or `hyperdisk-ml`) disk mounted at `/mnt/data` — GCE TPU VMs cannot be stopped/paused and must be deleted when idle.
 - Monitor live TPU utilization via `make tpu-top-window`, `make tpu-tmux`, or `make tpu-top`.

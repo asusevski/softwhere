@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -338,3 +339,33 @@ def test_tpu_scripts_dry_run(script_args, expected_snippets):
     out = res.stdout
     for snippet in expected_snippets:
         assert snippet in out, f"Expected {snippet!r} in output:\n{out}"
+
+
+@pytest.mark.parametrize("scope", [[], ["--multi-host", "2x4"]])
+@pytest.mark.parametrize("duration", [[], ["--max-run-duration"], ["--max-run-duration", "0h"],
+                                      ["--max-run-duration", "169h"], ["--max-run-duration", "abc"]])
+def test_flex_start_requires_runtime_per_launch(scope, duration):
+    result = subprocess.run(
+        ["bash", "tpu/create_flex_start.sh", "--dry-run", *scope, *duration],
+        cwd=REPO_ROOT, text=True, capture_output=True, stdin=subprocess.DEVNULL,
+    )
+    assert result.returncode == 2
+    assert "--max-run-duration" in result.stderr
+    assert not result.stdout
+
+
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="requires a POSIX terminal")
+def test_flex_start_prompts_for_hours_in_terminal():
+    master, slave = os.openpty()
+    try:
+        os.write(master, b"4\n")
+        result = subprocess.run(
+            ["bash", "tpu/create_flex_start.sh", "--name", "test-flex", "--dry-run"],
+            cwd=REPO_ROOT, text=True, stdin=slave, capture_output=True, timeout=5, check=True,
+        )
+    finally:
+        os.close(slave)
+        os.close(master)
+    assert "Maximum runtime for test-flex" in result.stderr
+    assert "--max-run-duration=4h" in result.stdout
+    assert "--instance-termination-action=DELETE" in result.stdout

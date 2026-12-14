@@ -21,13 +21,16 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 import wandb
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 from device_utils import (
+    all_reduce_sum,
     amp_autocast,
+    cleanup_distributed,
+    init_distributed,
     cpu_state_dict,
     load_state_dict_cpu,
     maybe_compile,
-    resolve_device,
     save_checkpoint_cpu,
     seed_all,
     synchronize,
@@ -44,6 +47,7 @@ from wandb_xprof import (
     StepPerfTracker,
     XProfCapture,
     init_wandb_run,
+    finish_distributed_run,
     is_wandb_active,
     log_checkpoint_artifact as _log_checkpoint_artifact,
 )
@@ -87,6 +91,7 @@ def parse_args():
                         help="optional distilled TokenLearner head checkpoint")
     parser.add_argument("--out", default=None)
     parser.add_argument("--log-every", type=int, default=25)
+    parser.add_argument("--verify-sync", action="store_true", help="check first gradients and final weights across ranks")
     parser.add_argument("--compile", action="store_true",
                         help="compile student selector with torch.compile (backend='tpu' on TPU)")
     parser.add_argument("--xprof", dest="xprof", action="store_true", default=None,
@@ -124,14 +129,15 @@ def wandb_config(args, device, grid, k, image_count, out):
     return config
 
 
-def init_wandb(args, device, grid, k, image_count, out):
+def init_wandb(args, ctx, grid, k, image_count, out):
     """Initialize wandb with unified TPU hardware monitoring and offline fallback."""
     run_name = args.wandb_name or os.environ.get("WANDB_NAME") or Path(out).stem
     return init_wandb_run(
         name=run_name,
         job_type="mini-end-to-end-train",
-        device=device,
-        config=wandb_config(args, device, grid, k, image_count, out),
+        device=ctx.device,
+        enabled=ctx.is_main,
+        config=wandb_config(args, ctx.device, grid, k, image_count, out),
         tags=[*WANDB_TAGS, f"variant:{args.variant}", f"sr:{args.tl_sr_mode}", f"S:{args.num_tokens}"],
     )
 
@@ -225,7 +231,7 @@ def cosine_loss(student, teacher):
     return 1.0 - (student * teacher).sum(dim=-1).mean()
 
 
-def train_step(args, teacher, student, images, k):
+def train_step(args, teacher, student, images, k, head):
     with torch.no_grad():
         t_sel = teacher.selector(images)
         t_idx = torch.topk(t_sel["selector_map"], k=k, sorted=True).indices
@@ -252,7 +258,7 @@ def train_step(args, teacher, student, images, k):
         losses["pat"] = F.mse_loss(s_patch.float(), t_patch.float())
     else:
         losses["pat"] = s_cls.new_tensor(0.0)
-    losses["div"] = diversity_loss_from_head(student.selector.head)
+    losses["div"] = diversity_loss_from_head(head)
 
     total = (
         args.lambda_cls * losses["cls"]
@@ -299,11 +305,54 @@ class MiniInputs:
         return self.cache.index_select(0, idx.to(self.device))
 
 
+def shard_paths(paths, ctx):
+    """Disjoint, interleaved shards even when class folders are sorted."""
+    if len(paths) < ctx.world_size:
+        raise ValueError("need at least one input image per rank")
+    return paths[ctx.rank::ctx.world_size]
+
+
+def distributed_losses(loss, parts, ctx):
+    if not ctx.enabled:
+        return loss, parts
+    means = torch.stack([v.detach().float() for v in (loss, *parts.values())])
+    all_reduce_sum(means)
+    means = means / ctx.world_size
+    return means[0], dict(zip(parts, means[1:].unbind()))
+
+
+@torch.no_grad()
+def check_replicas(tensors, label):
+    flat = torch.cat([t.detach().float().reshape(-1) for t in tensors])
+    reference = flat.clone()
+    torch.distributed.broadcast(reference, src=0)
+    mismatch = (flat - reference).abs().max().reshape(1)
+    all_reduce_sum(mismatch)
+    if mismatch.item() != 0:
+        raise RuntimeError(f"replicas differ or are non-finite: {label}")
+
+
 def main():
     args = parse_args()
-    device = resolve_device()
+    ctx = init_distributed()
+    try:
+        train(args, ctx)
+        finish_distributed_run(ctx)
+    finally:
+        cleanup_distributed()
+
+
+def train(args, ctx):
+    device = ctx.device
+    args.world_size = ctx.world_size
+    args.distributed_backend = ctx.backend
+    args.global_batch_size = args.batch_size * ctx.world_size
+    if args.verify_sync and not ctx.enabled:
+        raise ValueError("--verify-sync requires a distributed launch")
+    if ctx.enabled and args.seed is None:
+        args.seed = 0
     if args.seed is not None:
-        seed_all(args.seed, device)
+        seed_all(args.seed + ctx.rank, device)
     grid = DEFAULT_HIGH_RES // 14
     k = int(args.k_ratio * grid * grid)
     out = default_output_path(args)
@@ -311,10 +360,14 @@ def main():
     paths = collect_image_paths(args.image_glob, args.n_images, include_ice_cream=args.image_glob is None)
     if not paths:
         raise SystemExit("no training images found")
+    image_count = len(paths)
+    paths = shard_paths(paths, ctx)
+    args.local_image_count = len(paths)
     transform = image_transform(DEFAULT_HIGH_RES)
-    args.resolved_input_mode = input_mode(args.input_mode, device, len(paths), args.steps * args.batch_size)
+    max_shard = (image_count + ctx.world_size - 1) // ctx.world_size
+    args.resolved_input_mode = input_mode(args.input_mode, device, max_shard, args.steps * args.batch_size)
 
-    with init_wandb(args, device, grid, k, len(paths), out) as run:
+    with init_wandb(args, ctx, grid, k, image_count, out) as run:
         teacher = LookWhereDownstream(args.checkpoint, DEFAULT_HIGH_RES, 0, k, True, device, head_type="mlp")
         teacher.eval()
         for p in teacher.parameters():
@@ -330,8 +383,12 @@ def main():
         if args.compile:
             student.selector = maybe_compile(student.selector, device, enable=True)
 
+        if ctx.enabled:
+            ids = [ctx.local_rank] if device.type == "cuda" else None
+            student.selector = DDP(student.selector, device_ids=ids)
+
         opt = torch.optim.AdamW(head.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-        print(f"training SoftWhere head on {len(paths)} images, steps={args.steps}, k={k}, tl_sr_mode={args.tl_sr_mode}")
+        print(f"rank={ctx.rank}/{ctx.world_size} local_images={len(paths)} global_batch={args.global_batch_size} steps={args.steps} k={k}")
 
         synchronize(device)
         started = time.perf_counter()
@@ -343,33 +400,40 @@ def main():
         run_label = args.wandb_name or Path(out).stem
         final_metrics = {
             "final/steps": args.steps,
-            "final/image_count": len(paths),
+            "final/image_count": image_count,
             "final/k": k,
         }
-        with XProfCapture(device=device, run_name=run_label, total_steps=args.steps, enabled=args.xprof) as xprof:
+        with XProfCapture(device=device, run_name=run_label, total_steps=args.steps, enabled=args.xprof if ctx.is_main else False) as xprof:
             for step in range(args.steps):
+                if ctx.enabled and step == xprof.end_step_exclusive:
+                    # Let rank zero finish the trace before starting the timed window.
+                    torch.distributed.barrier()
                 tracker.start_step(measure_from=xprof.end_step_exclusive)
                 with xprof.step_context(step, label="mini_e2e_step"):
                     idx = torch.randint(0, len(paths), (args.batch_size,))
                     with xprof.record_scope("mini_input"):
                         images = inputs.batch(idx)
                     with amp_autocast(device, dtype=torch.bfloat16):
-                        loss, parts = train_step(args, teacher, student, images, k)
+                        loss, parts = train_step(args, teacher, student, images, k, head)
                     loss.backward()
+                    if args.verify_sync and ctx.enabled and step == 0:
+                        check_replicas((p.grad for p in head.parameters()), "gradients")
                     grad_norm = torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0)
                     opt.step()
                     opt.zero_grad(set_to_none=True)
 
                 is_log_step = (args.log_every > 0 and step % args.log_every == 0) or step == args.steps - 1
-                step_perf = tracker.end_step(step, args.batch_size, force_sync=is_log_step)
+                step_perf = tracker.end_step(step, args.global_batch_size, force_sync=is_log_step)
 
                 if is_log_step:
+                    loss, parts = distributed_losses(loss, parts, ctx)
+                if is_log_step and ctx.is_main:
                     final_metrics = {
                         "final/total_loss": loss.detach().float().item(),
                         "final/grad_norm": float(grad_norm.detach().float().item()),
                         "final/lr": opt.param_groups[0]["lr"],
                         "final/steps": args.steps,
-                        "final/image_count": len(paths),
+                        "final/image_count": image_count,
                         "final/k": k,
                     }
                     final_metrics.update({
@@ -385,11 +449,17 @@ def main():
 
             # Include one-time decoding and transfer, exclude chart rendering and uploads.
             elapsed = time.perf_counter() - started
+            if args.verify_sync and ctx.enabled:
+                check_replicas(head.parameters(), "weights")
+                if ctx.is_main:
+                    print("PASS: first gradients and final head weights match on all ranks")
+            if not ctx.is_main:
+                return
             input_metrics = {
                 "input/setup_s": setup_seconds,
                 "input/cache_gib": cache_bytes / 2**30,
                 "input/setup_and_loop_s": elapsed,
-                "input/setup_and_loop_imgs_per_sec": args.batch_size * args.steps / elapsed,
+                "input/setup_and_loop_imgs_per_sec": args.global_batch_size * args.steps / elapsed,
             }
             print(f"input setup + loop: {elapsed:.3f}s")
             xprof.log_to_wandb(run, perf_tracker=tracker, title=run_label, extra_metrics=input_metrics)

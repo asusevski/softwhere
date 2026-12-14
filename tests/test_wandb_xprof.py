@@ -459,3 +459,31 @@ def test_open_tokenlearner_xprof_bridge(monkeypatch):
     tracker.start_step()
     rec = tracker.end_step(0, 4)
     assert rec["perf/step_ms"] > 0
+
+
+def test_explicit_online_mode_loads_dotenv(monkeypatch):
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+    monkeypatch.setattr(wandb_xprof, "load_dotenv_files",
+                        lambda: monkeypatch.setenv("WANDB_API_KEY", "test-only"))
+    assert wandb_xprof.resolve_wandb_mode("online") == "online"
+    assert os.environ["WANDB_API_KEY"] == "test-only"
+
+
+def test_finish_distributed_run_waits_for_logging_before_exit(monkeypatch):
+    from types import SimpleNamespace
+
+    events = []
+    monkeypatch.setattr(wandb_xprof.wandb, "teardown", lambda: events.append("teardown"))
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: events.append("barrier"))
+    monkeypatch.setattr(wandb_xprof, "synchronize", lambda device: events.append("sync"))
+    ctx = SimpleNamespace(enabled=True, is_main=True, device="cpu")
+    wandb_xprof.finish_distributed_run(ctx)
+    assert events == ["teardown", "barrier", "sync"]
+    events.clear()
+    ctx.is_main = False
+    otl_xprof_wandb.finish_distributed_run(ctx)
+    assert events == ["barrier", "sync"]
+    events.clear()
+    ctx.enabled = False
+    wandb_xprof.finish_distributed_run(ctx)
+    assert events == []

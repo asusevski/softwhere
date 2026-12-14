@@ -10,6 +10,7 @@ import contextlib
 import os
 import random
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -217,7 +218,17 @@ def _to_cpu_tree(obj: Any) -> Any:
 
 
 def save_checkpoint_cpu(obj: Any, path: str | os.PathLike[str]) -> None:
-    torch.save(_to_cpu_tree(obj), path)
+    """Replace the previous checkpoint only after a complete write."""
+    target = Path(path)
+    tmp = tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", delete=False)
+    try:
+        with tmp:
+            torch.save(_to_cpu_tree(obj), tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, target)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def init_distributed(requested_device: str | None = None) -> DistributedContext:

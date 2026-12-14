@@ -5,11 +5,11 @@ from pathlib import Path
 import timm
 import torch
 import wandb
-from datasets import load_dataset
 from torch.nn import CrossEntropyLoss
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
+from torchvision.datasets import ImageFolder
 from tqdm import tqdm
 
 from data.data_loading import ImageNetDataset
@@ -30,6 +30,7 @@ from wandb_xprof import (
     StepPerfTracker,
     XProfCapture,
     init_wandb_run,
+    finish_distributed_run,
     is_wandb_active,
     log_checkpoint_artifact,
 )
@@ -55,6 +56,7 @@ class DINOv2(torch.nn.Module):
 def parse_args():
     parser = argparse.ArgumentParser(description="Fine-tune LookWhere or DINOv2 on ImageNet-1k (TorchTPU / CUDA / CPU)")
     parser.add_argument("--checkpoint", default="lookwhere_dinov2.pt")
+    parser.add_argument("--image-folder", help="local root containing train/ and val/ class folders")
     parser.add_argument("--baseline-dinov2", action="store_true",
                         help="train plain DINOv2 instead of LookWhereDownstream")
     parser.add_argument("--lr", type=float, default=1.0e-5)
@@ -77,17 +79,32 @@ def parse_args():
     return parser.parse_args()
 
 
+def load_splits(image_folder, num_classes):
+    if not image_folder:
+        from datasets import load_dataset
+
+        return (load_dataset("imagenet-1k", split="train"),
+                load_dataset("imagenet-1k", split="validation"))
+
+    train = ImageFolder(Path(image_folder) / "train")
+    val = ImageFolder(Path(image_folder) / "val")
+    if train.class_to_idx != val.class_to_idx or len(train.classes) != num_classes:
+        raise ValueError("train and val must share class names matching --num-classes")
+    return train, val
+
+
 def train(dist_ctx, model, args, log_file):
     device = dist_ctx.device
     pin_memory = device.type == "cuda"
 
+    train_split, val_split = load_splits(args.image_folder, args.num_classes)
     train_dataset = ImageNetDataset(
-        dataset=load_dataset("imagenet-1k", split="train"),
-        do_augment="3aug",
+        dataset=train_split,
+        do_augment=True,
         img_size=args.img_size,
     )
     train_sampler = (
-        DistributedSampler(train_dataset, num_replicas=dist_ctx.world_size, rank=dist_ctx.rank, shuffle=True)
+        DistributedSampler(train_dataset, num_replicas=dist_ctx.world_size, rank=dist_ctx.rank, shuffle=True, seed=args.seed)
         if dist_ctx.enabled
         else None
     )
@@ -102,7 +119,7 @@ def train(dist_ctx, model, args, log_file):
     )
 
     val_dataset = ImageNetDataset(
-        dataset=load_dataset("imagenet-1k", split="validation"),
+        dataset=val_split,
         do_augment=False,
         img_size=args.img_size,
     )
@@ -121,6 +138,8 @@ def train(dist_ctx, model, args, log_file):
         drop_last=False,
     )
 
+    if not len(train_loader):
+        raise ValueError("training set is too small for the global batch size")
     total_steps = int(args.epochs * len(train_loader))
     warmup_steps = math.ceil(total_steps * 0.1)
     sched_config = {
@@ -139,6 +158,9 @@ def train(dist_ctx, model, args, log_file):
         **vars(args),
         "checkpoint": Path(args.checkpoint).name if args.checkpoint else None,
         "world_size": dist_ctx.world_size,
+        "global_batch_size": args.batch_size * dist_ctx.world_size,
+        "train_images": len(train_dataset),
+        "val_images": len(val_dataset),
         "distributed_backend": dist_ctx.backend,
         "total_steps": total_steps,
     }
@@ -168,7 +190,8 @@ def train(dist_ctx, model, args, log_file):
                 if train_sampler is not None:
                     train_sampler.set_epoch(epoch)
                 model.train()
-                losses = []
+                loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+                train_images = 0
                 current_lr = args.lr
                 iterator = tqdm(train_loader, disable=not dist_ctx.is_main)
                 for batch_images, batch_labels in iterator:
@@ -194,17 +217,21 @@ def train(dist_ctx, model, args, log_file):
                         scaler.update()
                         optimizer.zero_grad(set_to_none=True)
 
+                    batch_size = batch_labels.size(0)
+                    batch_loss = loss.detach().float()
+                    loss_sum += batch_loss * batch_size
+                    train_images += batch_size
                     is_log_step = args.log_every > 0 and step_counter % args.log_every == 0
                     step_perf = tracker.end_step(
-                        step_counter, args.batch_size * dist_ctx.world_size, force_sync=is_log_step
+                        step_counter, batch_size * dist_ctx.world_size, force_sync=is_log_step
                     )
-                    loss_val = loss.detach().float().cpu().item()
-                    losses.append(loss_val)
+                    if is_log_step:
+                        loss_val = all_reduce_sum(batch_loss) / dist_ctx.world_size
 
                     if dist_ctx.is_main and is_wandb_active(run) and is_log_step:
                         wandb.log({
                             "train/step": step_counter,
-                            "train/loss": loss_val,
+                            "train/loss": loss_val.item(),
                             "train/lr": current_lr,
                             "train/grad_norm": float(grad_norm.detach().float().item()),
                             "train/epoch": epoch,
@@ -217,6 +244,8 @@ def train(dist_ctx, model, args, log_file):
                     xprof_logged = True
 
                 model.eval()
+                # DistributedSampler pads the last ranks with repeated samples.
+                valid_count = len(range(dist_ctx.rank, len(val_dataset), dist_ctx.world_size))
                 correct = 0
                 total = 0
                 with torch.no_grad():
@@ -227,14 +256,15 @@ def train(dist_ctx, model, args, log_file):
                         with amp_autocast(device):
                             logits = model(batch_images)
 
-                        correct += int((logits.argmax(dim=-1) == batch_labels).sum().item())
-                        total += int(batch_labels.size(0))
+                        n = min(batch_labels.size(0), valid_count - total)
+                        correct += int((logits[:n].argmax(dim=-1) == batch_labels[:n]).sum().item())
+                        total += n
 
                 # SPMD-safe reduction across all ranks when running distributed.
-                stats = torch.tensor([correct, total], dtype=torch.float64, device=device)
+                stats = torch.tensor([correct, total], dtype=torch.int32, device=device)
                 all_reduce_sum(stats)
                 accuracy = float(stats[0].item() / max(1.0, stats[1].item()))
-                mean_loss = float(torch.tensor(losses, dtype=torch.float64).mean().item()) if losses else 0.0
+                mean_loss = all_reduce_sum(loss_sum).item() / (train_images * dist_ctx.world_size)
 
                 if dist_ctx.is_main:
                     print(epoch, accuracy, mean_loss, current_lr)
@@ -281,6 +311,12 @@ def main():
                 is_cls=True,
                 device=dist_ctx.device,
             )
+            # LookWhere uses the frozen selector's prefix tokens instead of the
+            # extractor's learned ones. DDP must only wait for gradients in use.
+            model.selector.requires_grad_(False)
+            for token in (model.extractor.model.cls_token, model.extractor.model.reg_token):
+                if token is not None:
+                    token.requires_grad_(False)
             default_log = f"is_LW={is_lookwhere}_K={args.k}_LR={args.lr}_E={args.epochs}.txt"
         else:
             model = DINOv2(args.num_classes, args.img_size).to(dist_ctx.device)
@@ -295,6 +331,7 @@ def main():
         model = maybe_compile(model, dist_ctx.device, enable=args.compile)
         log_file = args.log_file or default_log
         train(dist_ctx, model, args, log_file)
+        finish_distributed_run(dist_ctx)
     finally:
         cleanup_distributed()
 
