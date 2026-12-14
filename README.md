@@ -822,6 +822,48 @@ between B and C at each size. The fixed compute budget gives each
 individual image fewer visits in the larger run. Only one training seed
 is tested, so the intervals describe query sampling uncertainty.
 
+### Does longer training help on the full Imagenette split?
+
+At global batch 64, 250 updates visit each of the 9,469 training images
+about 1.69 times on average. Extending to 4,624 updates gives 295,936
+draws, about 31.25 visits per image. That matches the exposure of the
+512-image study to within one update. It also spends more compute.
+
+Run on one prepared four-chip v6e VM. Both arms start from the same
+original v10 head and fresh AdamW state. B uses CLS and map loss. C
+also applies coverage KL with weight 1. Keep the shuffle, seed 42,
+LR 3e-5, 16 images per chip, 72 patches and ADE manifest fixed.
+Choose a new directory on the persistent disk and run sequentially.
+
+```bash
+set -e
+root=personal/coverage-duration
+mkdir "$root"
+export WANDB_GROUP=coverage-duration
+for job in baseline regularized 250 1000 2000 4624; do
+    ./tpu/run_coverage_duration.sh "$root" "$job"
+done
+OMP_NUM_THREADS=2 uv run --no-sync python lookwhere/coverage_scale.py \
+    --duration "$root" > "$root/comparison.json"
+```
+
+If training stops after a recovery save, rerun **only the interrupted arm**
+with `./tpu/run_coverage_duration.sh "$root" baseline --resume` (substitute
+`regularized` for C). Then continue with the remaining jobs. Keep the
+same checkout, data, chip count and settings. The `*-resume.pt` files
+hold optimizer and sampling state on disk. The separate `*-step-N.pt`
+exports and final `baseline.pt` and `regularized.pt` are head weights
+for evaluation. Step numbers count completed optimizer updates.
+
+The comparison checks all eight head hashes against the evaluations,
+matches reference selections, scores and query positions, and reports
+sampled ADE accuracy at all four checkpoints. Use 1,000 and 2,000 steps
+for description only. The four paired contrasts are B and C at 4,624
+versus their own 250-step checkpoints, final C versus final B, and final
+C versus the fixed grid. Use 20,000 whole-query-image bootstrap draws,
+98.75% intervals and a ±0.5 percentage point margin for this exploratory
+family. Reusing the same split and seed limits generalization.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:

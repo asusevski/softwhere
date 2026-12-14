@@ -41,6 +41,8 @@ from device_utils import (
     synchronize,
 )
 from modeling import LookWhereDownstream
+from mini_recovery import load_recovery, recovery_config, save_update
+from tokenlearner.checkpoint import restore_rng
 from softwhere_experiment_utils import (
     DEFAULT_HIGH_RES,
     PATCH_SIZE,
@@ -81,7 +83,12 @@ def parse_args(argv=None):
     parser.add_argument("--num-tokens", type=int, default=4)
     parser.add_argument("--tl-agg", choices=["max", "mean", "logsumexp"], default="max")
     parser.add_argument("--tl-sr-mode", choices=["none", "conv"], default="conv")
-    parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--steps", type=int, default=1000, help="total updates including resumed steps")
+    parser.add_argument("--save-steps", type=int, nargs="+", default=[],
+                        help="export raw heads after these completed updates")
+    parser.add_argument("--checkpoint-every", type=int, default=0,
+                        help="replace the local recovery checkpoint every N updates (0 disables)")
+    parser.add_argument("--resume", help="continue from a local *-resume.pt checkpoint")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--n-images", type=int, default=512)
@@ -118,6 +125,10 @@ def parse_args(argv=None):
                         help="disable XProf profiling capture")
     parser.add_argument("--wandb-name", default=None)
     args = parser.parse_args(argv)
+    if args.steps < 1 or args.checkpoint_every < 0:
+        parser.error("--steps must be positive and --checkpoint-every must be nonnegative")
+    if len(set(args.save_steps)) != len(args.save_steps) or any(not 1 <= n <= args.steps for n in args.save_steps):
+        parser.error("--save-steps must be distinct updates between 1 and --steps")
     if args.sampling == "shuffle" and args.seed is None:
         parser.error("--sampling shuffle requires --seed")
     if args.stratified and (not args.image_glob or args.seed is None):
@@ -145,7 +156,7 @@ def wandb_config(args, device, grid, k, image_count, out):
     config = {
         key: value
         for key, value in vars(args).items()
-        if key not in {"image_glob", "out"}
+        if key not in {"image_glob", "out", "resume"}
     }
     config.update({
         "checkpoint": Path(args.checkpoint).name if args.checkpoint else None,
@@ -198,14 +209,14 @@ def log_training_metrics(run, step, loss, parts, grad_norm, opt, step_perf=None)
     })
 
 
-def log_checkpoint_artifact(run, out, args, k, final_metrics):
+def log_checkpoint_artifact(run, out, args, k, final_metrics, *, step=None):
     if not WANDB_LOG_ARTIFACT or not is_wandb_active(run):
         return
     metadata = {key.replace("final/", ""): value for key, value in final_metrics.items()}
     _log_checkpoint_artifact(
         run,
         out,
-        artifact_prefix="softwhere-mini-e2e",
+        artifact_prefix="softwhere-mini-e2e" if step is None else f"softwhere-mini-e2e-step-{step}",
         metadata={
             "variant": args.variant,
             "num_tokens": args.num_tokens,
@@ -469,6 +480,19 @@ def train(args, ctx):
     paths = training_image_paths(args)
     if not paths:
         raise SystemExit("no training images found")
+    cfg = state = None
+    if args.checkpoint_every or args.resume:
+        cfg = recovery_config(args, paths, device, grid, k)
+    if args.resume:
+        state = load_recovery(args.resume, cfg, args.steps)
+    first_step = state["global_step"] if state else 0
+    remaining = args.steps - first_step
+    if cfg:
+        # Identify the exact inputs and the segment in W&B without logging paths.
+        args.first_step = first_step
+        args.images_sha256 = cfg["images_sha256"]
+        args.checkpoint_sha256 = cfg["checkpoint_sha256"]
+        args.init_head_sha256 = cfg["init_head_sha256"]
     image_count = len(paths)
     paths = shard_paths(paths, ctx)
     args.local_image_count = len(paths)
@@ -483,7 +507,9 @@ def train(args, ctx):
             p.requires_grad_(False)
 
         student = make_softwhere(args, device, k, is_cls=True)
-        if args.init_head:
+        if state:
+            student.selector.head.load_state_dict(state["head"])
+        elif args.init_head:
             student.selector.head.load_state_dict(load_state_dict_cpu(args.init_head))
             print(f"initialized head from {args.init_head}")
         head = freeze_for_head_training(student)
@@ -497,6 +523,9 @@ def train(args, ctx):
             student.selector = DDP(student.selector, device_ids=ids)
 
         opt = torch.optim.AdamW(head.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        if state:
+            opt.load_state_dict(state["optim"])
+            print(f"resumed after {first_step} updates")
         print(f"rank={ctx.rank}/{ctx.world_size} local_images={len(paths)} global_batch={args.global_batch_size} steps={args.steps} k={k}")
 
         synchronize(device)
@@ -506,6 +535,10 @@ def train(args, ctx):
         if args.sampling == "shuffle":
             batches = shuffled_batches(len(paths), args.batch_size, seed=args.seed + ctx.rank)
             seen = torch.zeros(len(paths), dtype=torch.bool, device="cpu")
+            # Replay only CPU indices to reconstruct both the permutation tail
+            # and the distinct-image counter without decoding or training.
+            for _ in range(first_step):
+                seen[next(batches)] = True
         setup_seconds = time.perf_counter() - started
         cache_bytes = inputs.cache.nbytes if inputs.cache is not None else 0
         print(f"input mode={args.resolved_input_mode} setup={setup_seconds:.3f}s cache={cache_bytes / 2**30:.3f} GiB")
@@ -516,13 +549,15 @@ def train(args, ctx):
             "final/image_count": image_count,
             "final/k": k,
         }
-        with XProfCapture(device=device, run_name=run_label, total_steps=args.steps, enabled=args.xprof if ctx.is_main else False) as xprof:
-            for step in range(args.steps):
-                if ctx.enabled and step == xprof.end_step_exclusive:
+        with XProfCapture(device=device, run_name=run_label, total_steps=remaining, enabled=args.xprof if ctx.is_main else False) as xprof:
+            if state:
+                restore_rng(ctx, state["rng"])
+            for local_step, step in enumerate(range(first_step, args.steps)):
+                if ctx.enabled and local_step == xprof.end_step_exclusive:
                     # Let rank zero finish the trace before starting the timed window.
                     torch.distributed.barrier()
                 tracker.start_step(measure_from=xprof.end_step_exclusive)
-                with xprof.step_context(step, label="mini_e2e_step"):
+                with xprof.step_context(local_step, label="mini_e2e_step"):
                     if batches is None:
                         idx = torch.randint(0, len(paths), (args.batch_size,))
                     else:
@@ -533,13 +568,16 @@ def train(args, ctx):
                     with amp_autocast(device, dtype=torch.bfloat16):
                         loss, parts = train_step(args, teacher, student, images, k, head)
                     loss.backward()
-                    if args.verify_sync and ctx.enabled and step == 0:
+                    if args.verify_sync and ctx.enabled and local_step == 0:
                         check_replicas((p.grad for p in head.parameters()), "gradients")
                     grad_norm = torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0)
                     opt.step()
                     opt.zero_grad(set_to_none=True)
 
-                is_log_step = (args.log_every > 0 and step % args.log_every == 0) or step == args.steps - 1
+                completed = step + 1
+                export = completed in args.save_steps
+                recover = args.checkpoint_every > 0 and completed % args.checkpoint_every == 0
+                is_log_step = export or (args.log_every > 0 and step % args.log_every == 0) or completed == args.steps
                 step_perf = tracker.end_step(step, args.global_batch_size, force_sync=is_log_step)
 
                 if is_log_step:
@@ -549,7 +587,7 @@ def train(args, ctx):
                         "final/total_loss": loss.detach().float().item(),
                         "final/grad_norm": float(grad_norm.detach().float().item()),
                         "final/lr": opt.param_groups[0]["lr"],
-                        "final/steps": args.steps,
+                        "final/steps": completed,
                         "final/image_count": image_count,
                         "final/k": k,
                     }
@@ -563,6 +601,11 @@ def train(args, ctx):
                         f"({step_perf['perf/step_ms']:.1f} ms)"
                     )
                     log_training_metrics(run, step, loss, parts, grad_norm, opt, step_perf=step_perf)
+
+                if export or recover:
+                    raw = save_update(ctx, out, completed, head, opt, cfg, export=export, recover=recover)
+                    if raw is not None:
+                        log_checkpoint_artifact(run, raw, args, k, final_metrics, step=completed)
 
             # Include one-time decoding and transfer, exclude chart rendering and uploads.
             elapsed = time.perf_counter() - started
@@ -587,7 +630,7 @@ def train(args, ctx):
                 "input/setup_s": setup_seconds,
                 "input/cache_gib": cache_bytes / 2**30,
                 "input/setup_and_loop_s": elapsed,
-                "input/setup_and_loop_imgs_per_sec": args.global_batch_size * args.steps / elapsed,
+                "input/setup_and_loop_imgs_per_sec": args.global_batch_size * remaining / elapsed,
             }
             print(f"input setup + loop: {elapsed:.3f}s")
             xprof.log_to_wandb(run, perf_tracker=tracker, title=run_label, extra_metrics=input_metrics)

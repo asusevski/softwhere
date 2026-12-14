@@ -46,6 +46,12 @@ When writing or editing PyTorch code in `lookwhere/` or `Open-TokenLearner/`:
 - Monitor live TPU utilization via `make tpu-top-window`, `make tpu-tmux`, or `make tpu-top`.
 - Never execute destructive GCP commands or commit secrets/project IDs in `tpu/config.env`.
 
+## Publishing experiment results
+
+- Post a top-level **Conversation comment** on each experiment PR when results are ready. Keep the report in the PR discussion even when the description has a summary. Include the tested commit, commands, data and split sizes, hardware, seeds, key settings, metrics with units, baseline comparisons, checks and limitations.
+- Link every relevant W&B run and available XProf profile. Identify interrupted attempts, retries and missing evidence. Keep credentials, private paths and raw logs out of comments.
+- Link follow-up results from the earlier PRs they extend. Verify the posted comment and links, and update the existing report for a rerun instead of posting a duplicate. Preserve other contributors' comments.
+
 ## Validation Commands
 
 Run these checks before committing changes:
