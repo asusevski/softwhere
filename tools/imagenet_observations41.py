@@ -266,8 +266,8 @@ def decision_plot(root, output, report):
         ax.set_yticks([])
         ax.set_ylim(0, 1)
         ax.set_xlim(min(-.6, lo)-.4, max(.1, hi)+.4)
-        ax.axvline(0, color=GRAY, lw=1)
-        ax.axvline(-.5, color=RUST, ls="--")
+        ax.axvline(0, ymin=.2, ymax=.7, color=GRAY, lw=1)
+        ax.axvline(-.5, ymin=.2, ymax=.7, color=RUST, ls="--")
         ax.plot([lo, hi], [.45, .45], color=TEAL, lw=3)
         ax.scatter(y, .45, color=TEAL, s=85)
         ax.text(.5, .82, f"{opt['challenger']} minus H3    {y:+.2f} pp    [{lo:+.2f}, {hi:+.2f}]",
