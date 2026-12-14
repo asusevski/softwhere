@@ -79,3 +79,14 @@ uv run --env-file .env --no-sync python -m tools.verify_imagenet41 \
 ```
 
 Only publish verified aggregate metrics, plots, and links. Keep run directories and counters with host identifiers private. Include aborted trials and any incomplete traces in the results. A complete API readback alone cannot establish scientific eligibility. The optimizer decision needs six screens and both independent confirmations.
+
+### Estimating the time for a full fit
+
+After all four paired comparisons pass their evidence checks, supply the applicable [Google Cloud rate](https://cloud.google.com/tpu/pricing) in USD per chip-hour and ISO 8601 timestamps with UTC offsets.
+
+```bash
+uv run --no-sync python -m tools.imagenet_budget41 "$STUDY41_ROOT/report/report41.json" \
+  --usd-per-chip-hour "$CHIP_RATE_USD" --reserve 0.15 --as-of "$NOW" --expires "$VM_EXPIRY"
+```
+
+The projection keeps the same valid-image exposure at the two grid transitions, including masked boundary batches. It holds checkpoint frequency fixed by valid-image exposure and charges the mean observed dense save time for each event. Each validation uses the observed initialization duration. Each phase adds the median setup and warmup time for its selected arm as a cold-start allowance. The extra 15% is a planning assumption. Changing GRPO keep rates, recompilation, checkpoint size and storage delays could exceed that allowance. Cost estimates exclude storage, tax, negotiated pricing and any idle time. A changed batch requires a fresh schedule and research validation.
