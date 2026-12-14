@@ -14,8 +14,13 @@ Example:
   .venv/bin/python mini_end_to_end.py --tl-sr-mode conv --steps 1000
 """
 import argparse
+import hashlib
+import math
 import os
+import random
 import time
+from collections import defaultdict
+from itertools import islice, zip_longest
 from pathlib import Path
 
 import torch
@@ -38,8 +43,10 @@ from device_utils import (
 from modeling import LookWhereDownstream
 from softwhere_experiment_utils import (
     DEFAULT_HIGH_RES,
+    PATCH_SIZE,
     collect_image_paths,
     diversity_loss_from_head,
+    foveal_maps_at_grid,
     image_transform,
     load_batch,
 )
@@ -64,7 +71,10 @@ WANDB_LOG_ARTIFACT = (
 )
 
 
-def parse_args():
+COVERAGE_CELLS = (8, 9)
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", default="lookwhere_dinov2.pt")
     parser.add_argument("--variant", choices=["v10", "v11"], default="v10")
@@ -76,17 +86,25 @@ def parse_args():
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--n-images", type=int, default=512)
     parser.add_argument("--image-glob", default=None)
+    parser.add_argument("--stratified", action="store_true",
+                        help="shuffle within parent classes, then sample round robin using --seed")
+    parser.add_argument("--sampling", choices=["replacement", "shuffle"], default="replacement",
+                        help="draw with replacement or cycle shuffled rank-local permutations")
     parser.add_argument("--input-mode", choices=["auto", "stream", "device"], default="auto",
                         help="cache deterministic image transforms on device or stream each batch")
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=0.01)
-    parser.add_argument("--k-ratio", type=float, default=0.10)
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument("--k-ratio", type=float, default=0.10)
+    size.add_argument("--budget", type=int, help="exact number of selected patches")
     parser.add_argument("--map-temp", type=float, default=1.0)
     parser.add_argument("--gate-temp", type=float, default=0.25)
     parser.add_argument("--lambda-cls", type=float, default=1.0)
     parser.add_argument("--lambda-pat", type=float, default=0.0)
     parser.add_argument("--lambda-map", type=float, default=1.0)
     parser.add_argument("--lambda-div", type=float, default=0.1)
+    parser.add_argument("--lambda-coverage", type=float, default=0.0,
+                        help="weight on uniform-to-cell KL for the 8x9 spatial grid")
     parser.add_argument("--init-head", default=None,
                         help="optional distilled TokenLearner head checkpoint")
     parser.add_argument("--out", default=None)
@@ -99,7 +117,21 @@ def parse_args():
     parser.add_argument("--no-xprof", dest="xprof", action="store_false",
                         help="disable XProf profiling capture")
     parser.add_argument("--wandb-name", default=None)
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.sampling == "shuffle" and args.seed is None:
+        parser.error("--sampling shuffle requires --seed")
+    if args.stratified and (not args.image_glob or args.seed is None):
+        parser.error("--stratified requires --image-glob and --seed")
+    if args.stratified and args.n_images < 1:
+        parser.error("--stratified requires a positive --n-images")
+    if not math.isfinite(args.lambda_coverage) or args.lambda_coverage < 0:
+        parser.error("--lambda-coverage must be finite and nonnegative")
+    if args.budget is not None:
+        patches = (DEFAULT_HIGH_RES // PATCH_SIZE) ** 2
+        if not 1 <= args.budget <= patches:
+            parser.error(f"--budget must be between 1 and {patches}")
+        args.k_ratio = None
+    return args
 
 
 def default_output_path(args):
@@ -124,6 +156,7 @@ def wandb_config(args, device, grid, k, image_count, out):
         "device": str(device),
         "high_res": DEFAULT_HIGH_RES,
         "grid": grid,
+        "coverage_cells": list(COVERAGE_CELLS),
         "k": k,
     })
     return config
@@ -231,6 +264,32 @@ def cosine_loss(student, teacher):
     return 1.0 - (student * teacher).sum(dim=-1).mean()
 
 
+def _cell_weights(size, cells, device):
+    """Fraction of each cell covered by each patch along one axis."""
+    # Use a common integer scale: one cell spans size units and one patch
+    # spans cells units. This splits boundary patches fairly on a 37x37 grid.
+    edges = torch.arange(cells + 1, device=device, dtype=torch.float32)[:, None] * size
+    left = torch.arange(size, device=device, dtype=torch.float32) * cells
+    overlap = torch.minimum(edges[1:], left + cells) - torch.maximum(edges[:-1], left)
+    return overlap.clamp_min(0) / size
+
+
+def coverage_loss(maps):
+    """Mean KL(uniform || cell mass) on positive [B,S,H,W] foveal scores.
+
+    Normalize each map separately before mixing to match equal pick quotas.
+    Balance the mixture per image, allowing individual maps to specialize.
+    """
+    with torch.autocast(maps.device.type, enabled=False):
+        rows = _cell_weights(maps.size(-2), COVERAGE_CELLS[0], maps.device)
+        cols = _cell_weights(maps.size(-1), COVERAGE_CELLS[1], maps.device)
+        cells = rows @ maps.float() @ cols.T
+        cells = cells + 1e-6  # keep empty cells differentiable
+        # Express mass relative to uniform, so the target is one in every cell.
+        relative = cells / cells.mean(dim=(-2, -1), keepdim=True)
+        return -relative.mean(dim=1).log().mean()
+
+
 def train_step(args, teacher, student, images, k, head):
     with torch.no_grad():
         t_sel = teacher.selector(images)
@@ -266,6 +325,11 @@ def train_step(args, teacher, student, images, k, head):
         + args.lambda_map * losses["map"]
         + args.lambda_div * losses["div"]
     )
+    if args.lambda_coverage > 0:
+        grid = DEFAULT_HIGH_RES // PATCH_SIZE
+        maps = foveal_maps_at_grid(head, grid).unflatten(-1, (grid, grid))
+        losses["coverage"] = coverage_loss(maps)
+        total = total + args.lambda_coverage * losses["coverage"]
     return total, losses
 
 
@@ -283,7 +347,7 @@ def input_mode(requested, device, count, draws):
 
 
 class MiniInputs:
-    """Cache only deterministic input pixels. Sampling stays on the original CPU RNG."""
+    """Cache only deterministic input pixels. Sampling stays on CPU."""
 
     def __init__(self, paths, transform, device, mode):
         self.paths = paths
@@ -305,11 +369,52 @@ class MiniInputs:
         return self.cache.index_select(0, idx.to(self.device))
 
 
+def training_image_paths(args):
+    """Build one ordered sample on every rank before taking rank-local shards."""
+    if not args.stratified:
+        return collect_image_paths(args.image_glob, args.n_images, include_ice_cream=args.image_glob is None)
+
+    # None disables the usual prefix limit on the sorted glob. An independent
+    # RNG keeps sampling identical across ranks despite rank-specific seeds.
+    pool = collect_image_paths(args.image_glob, n_images=None)
+    if len(pool) < args.n_images:
+        raise ValueError(f"Requested {args.n_images} training images but found {len(pool)}")
+    classes = defaultdict(list)
+    for path in pool:
+        classes[Path(path).parent.name].append(path)
+    rng = random.Random(args.seed)
+    groups = [classes[name] for name in sorted(classes)]
+    for group in groups:
+        rng.shuffle(group)
+    rounds = (path for row in zip_longest(*groups) for path in row if path is not None)
+    paths = list(islice(rounds, args.n_images))
+    rows = "\n".join("/".join(Path(path).parts[-2:]) for path in paths)
+    args.image_manifest_sha256 = hashlib.sha256(rows.encode("utf-8")).hexdigest()
+    args.image_pool_count = len(pool)
+    args.image_class_count = len(groups)
+    return paths
+
+
 def shard_paths(paths, ctx):
     """Disjoint, interleaved shards even when class folders are sorted."""
     if len(paths) < ctx.world_size:
         raise ValueError("need at least one input image per rank")
     return paths[ctx.rank::ctx.world_size]
+
+
+def shuffled_batches(count, batch_size, *, seed):
+    """Yield fixed-size CPU batches from consecutive permutations, carrying tails."""
+    if count < 1 or batch_size < 1:
+        raise ValueError("count and batch_size must be positive")
+    rng = torch.Generator(device="cpu").manual_seed(seed)
+    pending = torch.empty(0, dtype=torch.long, device="cpu")
+    while True:
+        if len(pending) < batch_size:
+            cycles = math.ceil((batch_size - len(pending)) / count)
+            extra = [torch.randperm(count, generator=rng, device="cpu") for _ in range(cycles)]
+            pending = torch.cat([pending, *extra])
+        yield pending[:batch_size]
+        pending = pending[batch_size:]
 
 
 def distributed_losses(loss, parts, ctx):
@@ -338,7 +443,11 @@ def main():
     try:
         train(args, ctx)
         finish_distributed_run(ctx)
-    finally:
+    except BaseException:
+        cleanup_distributed()
+        raise
+    # TorchTPU needs the group for its final exit barrier after a clean run.
+    if ctx.backend != "tpu_dist":
         cleanup_distributed()
 
 
@@ -353,11 +462,11 @@ def train(args, ctx):
         args.seed = 0
     if args.seed is not None:
         seed_all(args.seed + ctx.rank, device)
-    grid = DEFAULT_HIGH_RES // 14
-    k = int(args.k_ratio * grid * grid)
+    grid = DEFAULT_HIGH_RES // PATCH_SIZE
+    k = args.budget if args.budget is not None else int(args.k_ratio * grid * grid)
     out = default_output_path(args)
 
-    paths = collect_image_paths(args.image_glob, args.n_images, include_ice_cream=args.image_glob is None)
+    paths = training_image_paths(args)
     if not paths:
         raise SystemExit("no training images found")
     image_count = len(paths)
@@ -393,6 +502,10 @@ def train(args, ctx):
         synchronize(device)
         started = time.perf_counter()
         inputs = MiniInputs(paths, transform, device, args.resolved_input_mode)
+        batches = seen = None
+        if args.sampling == "shuffle":
+            batches = shuffled_batches(len(paths), args.batch_size, seed=args.seed + ctx.rank)
+            seen = torch.zeros(len(paths), dtype=torch.bool, device="cpu")
         setup_seconds = time.perf_counter() - started
         cache_bytes = inputs.cache.nbytes if inputs.cache is not None else 0
         print(f"input mode={args.resolved_input_mode} setup={setup_seconds:.3f}s cache={cache_bytes / 2**30:.3f} GiB")
@@ -410,7 +523,11 @@ def train(args, ctx):
                     torch.distributed.barrier()
                 tracker.start_step(measure_from=xprof.end_step_exclusive)
                 with xprof.step_context(step, label="mini_e2e_step"):
-                    idx = torch.randint(0, len(paths), (args.batch_size,))
+                    if batches is None:
+                        idx = torch.randint(0, len(paths), (args.batch_size,))
+                    else:
+                        idx = next(batches)
+                        seen[idx] = True
                     with xprof.record_scope("mini_input"):
                         images = inputs.batch(idx)
                     with amp_autocast(device, dtype=torch.bfloat16):
@@ -453,6 +570,17 @@ def train(args, ctx):
                 check_replicas(head.parameters(), "weights")
                 if ctx.is_main:
                     print("PASS: first gradients and final head weights match on all ranks")
+            if seen is not None:
+                local = seen.sum(dtype=torch.int32).reshape(1).to(device)
+                unique = int(all_reduce_sum(local).item())
+                draws = args.steps * args.global_batch_size
+                # Disjoint strided shards differ by at most one image, and
+                # every rank draws the same number of complete batches.
+                if unique != min(image_count, draws):
+                    raise RuntimeError(f"Shuffle saw {unique} unique images, expected {min(image_count, draws)}")
+                if ctx.is_main:
+                    print(f"sampling=shuffle unique_images={unique} image_draws={draws}")
+                    final_metrics.update({"final/unique_images": unique, "final/image_draws": draws})
             if not ctx.is_main:
                 return
             input_metrics = {
