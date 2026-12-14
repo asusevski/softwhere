@@ -1125,6 +1125,42 @@ Report both seeds separately. Keep the ≥6-component subset, overlap with
 distance 2, fallback picks and Imagenette accuracy as diagnostics. The timed
 pass covers all six policies together. Profile a separate Imagenette window.
 
+### Transfer the final selector heads to the frozen backbone
+
+Use the two `fixed` Stage 2 folders above. The transfer runner checks the
+final weight hashes and loads only the scoring heads. Every policy shares
+the original frozen LookWhere backbone, prefix tokens and extractor. The
+selector and its resizing use FP32. The extractor uses the normal backend
+autocast settings. Each policy gets its own feature bank.
+
+```bash
+set -e
+out=personal/spacing-transfer
+mkdir "$out"
+export SOFTWHERE_BACKEND=tpu WANDB_GROUP=spacing-transfer SOFTWHERE_XPROF=1
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+for task in hr ade; do
+  ./tpu/run_tpu_dist.sh lookwhere/transfer_eval.py --task "$task" \
+    --output "$out/$task" --stage2-source "f42=$s42/fixed" \
+    --stage2-source "f43=$s43/fixed" --distances 1 2 3 --budgets 16 72 128 \
+    --seed 42 --workers 4 --batch-size 16 --score-threads 8
+done
+uv run --no-sync python lookwhere/stage2_transfer_stats.py "$out" > "$out/comparison.json"
+uv run --no-sync python lookwhere/stage2_transfer_plot.py "$out"
+```
+
+Distance 1 uses the unsuppressed LookWhere top-k as the matched control.
+Distances 2 and 3 suppress the same neighbors for both scoring methods.
+The image-independent control takes cell centers on 4×4 and 8×9 grids.
+For 128 picks, seven rows have 12 columns and four rows have 11 columns.
+Each run saves per-image counts and their checksum. Use the adjusted
+whole-image intervals from the comparison for inference. Per-run intervals
+are nominal. Report sampled ADE20K mIoU as a descriptive metric.
+
+For a single-host distributed run, allow over 21 GiB free for ADE feature
+shards plus the 2 GiB reserve and space for profiles. Keep outputs in a
+fresh directory. Successful runs remove their temporary feature shards.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:
@@ -1242,12 +1278,9 @@ classification or segmentation numbers.
   covers experiments 1–7 on one v6e. Four-chip testing covers one
   `ct6e-standard-4t` host, mini E2E scaling and bounded training checks.
   Multi-host training, full ImageNet streaming and convergence remain unverified.
-- **Downstream LookWhere harnesses not yet implemented:** The repo currently
-  covers diagnostic coverage experiments (`exp1`–`exp7`), `lookwhere/finetune_imagenet.py`,
-  and `Open-TokenLearner/train.py`. Full 518×518 ImageNet-1k PyTorch pretraining
-  and downstream LookWhere-comparable kNN classification (ImageNet-HR) and kNN
-  segmentation (ADE20K) evaluation harnesses described in `SoftWhere_Proposal.pdf`
-  are the next milestone.
+- **Transfer scope.** Frozen ViT-B/14 probes cover ImageNet-HR and sampled
+  ADE20K labels. Full ImageNet-1K training, the official ViT-S comparison,
+  dense Mask2Former segmentation and the LookThere comparison remain open.
 - **Archival JAX code untouched:** `lookwhere/original_jax_tpu_pretraining/` is
   retained as upstream reference JAX/Flax code and is intentionally outside the
   TorchTPU migration.

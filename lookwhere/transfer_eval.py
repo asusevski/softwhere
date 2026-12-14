@@ -6,6 +6,8 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
+import shutil
 import time
 
 import torch
@@ -34,6 +36,10 @@ def parse_args(argv=None):
     parser.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
     parser.add_argument("--baseline", type=Path, help="Continued v10 head without coverage penalty")
     parser.add_argument("--regularized", type=Path, help="Matched v10 head with coverage penalty")
+    parser.add_argument("--stage2-source", action="append", metavar="LABEL=DIR",
+                        help="Final Stage 2 weights and metrics. Repeat for paired frozen heads.")
+    parser.add_argument("--distances", nargs="+", type=int, choices=(1, 2, 3),
+                        help="Stage 2 student distances. Defaults to 2 with a Stage 2 source.")
     parser.add_argument("--ade-root", type=Path, default=default_ade_root())
     parser.add_argument("--budgets", nargs="+", type=int, default=[16, 72, 128])
     parser.add_argument("--spacing-control", action="store_true",
@@ -44,6 +50,22 @@ def parse_args(argv=None):
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, help="Smoke test only, images per split")
     args = parser.parse_args(argv)
+    if args.stage2_source:
+        if args.baseline or args.regularized or any(k not in (16, 72, 128) for k in args.budgets):
+            parser.error("Stage 2 needs budgets from 16, 72, 128 and no continuation heads")
+        args.spacing_control = True
+        args.distances = args.distances or [2]
+        if len(set(args.distances)) != len(args.distances):
+            parser.error("Use distinct Stage 2 distances")
+        sources = {}
+        for item in args.stage2_source:
+            label, _, path = item.partition("=")
+            if not re.fullmatch(r"[a-z][a-z0-9]*", label) or not path or label in sources or label == "lookwhere":
+                parser.error("Use a unique lowercase alphanumeric LABEL=DIR per Stage 2 head")
+            sources[label] = Path(path)
+        args.stage2_source = sources
+    elif args.distances is not None:
+        parser.error("--distances requires --stage2-source")
     if (args.baseline or args.regularized) and not (args.baseline and args.regularized and args.spacing_control):
         parser.error("Joint transfer requires --baseline, --regularized and --spacing-control")
     if args.score_threads is not None and args.score_threads < 1:
@@ -101,6 +123,8 @@ def evaluate(shards, config, *, per_image=None):
         if not (config.get("baseline") and config.get("regularized") and config["spacing_control"]):
             raise ValueError("Joint transfer requires both heads and the spacing control")
         methods.extend(("baseline", "regularized"))
+    if "stage2" in config:
+        methods = config["methods"]
     for k in config["budgets"]:
         counts = {method: {} for method in methods}
         for method in methods:
@@ -113,9 +137,14 @@ def evaluate(shards, config, *, per_image=None):
                 per_image[key] = {field: values.tolist() for field, values in counts[method].items()}
             if method != "lookwhere":
                 results[key].update(paired_gain(counts["lookwhere"], counts[method], seed=config["seed"]))
-            if method not in ("lookwhere", "lookwhere_nms") and config["spacing_control"]:
-                controlled = paired_gain(counts["lookwhere_nms"], counts[method], seed=config["seed"])
+            if method not in ("lookwhere", "lookwhere_nms", "lookwhere_d3") and config["spacing_control"]:
+                control = {"1": "lookwhere", "3": "lookwhere_d3"}.get(
+                    method[-1] if "stage2" in config else "", "lookwhere_nms")
+                controlled = paired_gain(counts[control], counts[method], seed=config["seed"])
                 results[key].update({f"vs_nms_{stat}": value for stat, value in controlled.items()})
+                if "stage2" in config and method != "grid":
+                    grid = paired_gain(counts["grid"], counts[method], seed=config["seed"])
+                    results[key].update({f"vs_grid_{stat}": value for stat, value in grid.items()})
             print(key, results[key], flush=True)
     return results
 
@@ -179,11 +208,30 @@ def run_eval(args, ctx):
         extra = dict(baseline=args.baseline, regularized=args.regularized)
         config.update({key: path.name for key, path in extra.items()})
     config["score_threads"] = getattr(args, "score_threads", None) or torch.get_num_threads()
-    if ctx.is_main:
-        config.update(checkpoint_sha256=fingerprint(args.checkpoint), head_sha256=fingerprint(args.head))
-        config.update({key + "_sha256": fingerprint(path) for key, path in extra.items()})
-    model = TransferFeatures(args.checkpoint, args.head, ctx.device,
-                             spacing_control=args.spacing_control, **extra).eval()
+    if getattr(args, "stage2_source", None):
+        from stage2_transfer import Stage2Transfer, methods
+
+        distances = tuple(args.distances)
+        keys = methods(tuple(args.stage2_source), distances)
+        # Four rank shards share the disk. ADE stores ten FP32 ViT-B features per image.
+        if ctx.enabled:
+            count = len(sampler) * ctx.world_size * len(keys) * len(args.budgets)
+            needed = count * 768 * 4 * (10 if args.task == "ade" else 1)
+            if shutil.disk_usage(args.output).free < needed + 2 * 1024**3:
+                raise RuntimeError(f"Insufficient shard space for {needed / 1024**3:.1f} GiB plus 2 GiB reserve")
+        model = Stage2Transfer(args.checkpoint, args.stage2_source, ctx.device, distances).eval()
+        for field in ("head", "nms_distance", "foveas"):
+            del config[field]
+        config.update(methods=keys, stage2=model.provenance, distances=list(distances),
+                      selector_dtype="float32", extractor="shared frozen LookWhere")
+        if ctx.is_main:
+            config["checkpoint_sha256"] = fingerprint(args.checkpoint)
+    else:
+        if ctx.is_main:
+            config.update(checkpoint_sha256=fingerprint(args.checkpoint), head_sha256=fingerprint(args.head))
+            config.update({key + "_sha256": fingerprint(path) for key, path in extra.items()})
+        model = TransferFeatures(args.checkpoint, args.head, ctx.device,
+                                 spacing_control=args.spacing_control, **extra).eval()
     with init_wandb_run(name=name, job_type="frozen-transfer", config=config, device=ctx.device,
                         enabled=ctx.is_main, tags=[args.task, "vit-b", "smoke" if args.limit else "transfer"]) as run:
         tracker = StepPerfTracker(device=ctx.device)
