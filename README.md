@@ -1161,6 +1161,44 @@ For a single-host distributed run, allow over 21 GiB free for ADE feature
 shards plus the 2 GiB reserve and space for profiles. Keep outputs in a
 fresh directory. Successful runs remove their temporary feature shards.
 
+### How many maps cover distinct regions?
+
+Use a fresh v10 convolutional head even for S=4 so every width has the
+same initialization protocol. The original trained S=4 head remains the
+default when `--fresh-head` is absent. Keep the 72-patch budget, 37×37
+training and validation grids, distance 2, and unit spatial KL weight.
+The first seed runs 2, 4 and 8 maps. Reverse this order for the second seed.
+
+```bash
+set -e
+out=personal/maps
+mkdir "$out"
+export SOFTWHERE_BACKEND=tpu WANDB_GROUP=maps SOFTWHERE_XPROF=1
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+sources=()
+for key in s2r42 s4r42 s8r42 s8r43 s4r43 s2r43; do
+  ./tpu/run_tpu_dist.sh lookwhere/stage2_train.py --arm fixed \
+    --fresh-head --foveas "${key:1:1}" --seed "${key: -2}" \
+    --output "$out/$key" --epochs 3 --lr 3e-5 --batch-size 16 --workers 4
+  sources+=(--stage2-source "$key=$out/$key")
+done
+for task in hr ade; do
+  ./tpu/run_tpu_dist.sh lookwhere/transfer_eval.py --task "$task" \
+    --output "$out/$task" "${sources[@]}" --distances 2 --budgets 72 \
+    --seed 42 --batch-size 16 --workers 4 --score-threads 8
+done
+uv run --no-sync python lookwhere/stage2_sweep_stats.py "$out" maps > "$out/comparison.json"
+uv run --no-sync python lookwhere/stage2_transfer_stats.py "$out" > "$out/transfer-comparison.json"
+uv run --no-sync python lookwhere/stage2_sweep_plot.py "$out" maps
+```
+
+Compare S=2 and S=8 to S=4 within each seed. The primary endpoints
+are Imagenette accuracy and pooled ADE20K small-component recall. Record
+pre-suppression overlap, peak collisions and entropy on all masks, including
+images with no eligible regions. The per-map quota changes with width,
+so overlap alone cannot establish collapse. Check crowded-image recall
+and transfer to a common frozen extractor before selecting a width.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:

@@ -1,5 +1,6 @@
 """Stage 2 pilot: joint v10 selection and extraction with a frozen LookWhere teacher."""
 
+import hashlib
 from pathlib import Path
 
 import torch
@@ -13,6 +14,15 @@ from softwhere_experiment_utils import DEFAULT_HIGH_RES, PATCH_SIZE
 
 
 _GRID = DEFAULT_HIGH_RES // PATCH_SIZE
+
+
+def _head_digest(head):
+    """Hash sorted initial CPU state by name, dtype, shape and contiguous bytes."""
+    digest = hashlib.sha256()
+    for name, tensor in sorted(head.state_dict().items()):
+        digest.update(f"{name}\t{tensor.dtype}\t{tuple(tensor.shape)}\n".encode())
+        digest.update(tensor.contiguous().numpy().tobytes())
+    return digest.hexdigest()
 
 
 def _pool_matrix(resolution):
@@ -39,13 +49,20 @@ def _keep_gate(scores, indices):
 class Stage2Model(nn.Module):
     """Train the selector head, extractor and classifier on shared frozen tokens."""
 
-    def __init__(self, checkpoint: Path, head: Path, device: torch.device, num_classes: int, k: int = 72):
+    def __init__(self, checkpoint: Path, head: Path | None, device: torch.device, num_classes: int,
+                 k: int = 72, *, foveas: int = 4, fresh_head: bool = False, seed: int = 42):
         super().__init__()
         if type(k) is not int or not 1 <= k <= _GRID**2:
             raise ValueError("k must be a positive patch count within the grid")
         if num_classes < 1:
             raise ValueError("num_classes must be positive")
+        if type(foveas) is not int or foveas not in (2, 4, 8):
+            raise ValueError("foveas must be 2, 4 or 8")
+        if not fresh_head and (head is None or foveas != 4):
+            raise ValueError("Warm start requires a four-map head")
         self.k = k
+        self.foveas = foveas
+        self.fresh_head = fresh_head
         model = LookWhereDownstream(str(checkpoint), DEFAULT_HIGH_RES, num_classes, k, True, device)
         self.selector = model.selector.requires_grad_(False).eval()
         self.extractor = model.extractor
@@ -54,11 +71,17 @@ class Stage2Model(nn.Module):
         for token in (self.extractor.model.cls_token, self.extractor.model.reg_token):
             if token is not None:
                 token.requires_grad_(False)
-        self.head = TokenLearnerSelectorHead(
-            dim=self.selector.model.embed_dim, num_tokens=4, variant="v10",
-            sr_mode="conv", sr_ratio=self.selector.resolution_multiplier,
-        )
-        self.head.load_state_dict(load_state_dict_cpu(head))
+        options = dict(dim=self.selector.model.embed_dim, num_tokens=foveas, variant="v10",
+                       sr_mode="conv", sr_ratio=self.selector.resolution_multiplier)
+        if fresh_head:
+            # CPU-only initialization leaves the training RNG independent of width.
+            with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+                torch.random.default_generator.manual_seed(seed)
+                self.head = TokenLearnerSelectorHead(**options)
+            self.initial_head_sha256 = _head_digest(self.head)
+        else:
+            self.head = TokenLearnerSelectorHead(**options)
+            self.head.load_state_dict(load_state_dict_cpu(head))
         self.head.to(device)
         for r in (6, 18):
             self.register_buffer(f"pool_{r}", _pool_matrix(r).to(device), persistent=False)
@@ -69,7 +92,7 @@ class Stage2Model(nn.Module):
         return self
 
     def maps(self, patch_tokens, resolution):
-        """Return FP32 [B, 4, 1369] scores after the training logit curriculum."""
+        """Return FP32 [B, S, 1369] scores after the training logit curriculum."""
         if type(resolution) is not int or resolution not in (6, 18, _GRID):
             raise ValueError("resolution must be 6, 18 or 37")
         with torch.autocast(patch_tokens.device.type, enabled=False):
