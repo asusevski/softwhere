@@ -1,5 +1,9 @@
 """Untimed ADE20K validation diagnostics for the paired Stage 2 sparsity sweep."""
 
+import hashlib
+import json
+from contextlib import nullcontext
+
 import torch
 
 from device_utils import all_reduce_sum, amp_autocast
@@ -39,7 +43,42 @@ def _quota_rows(scores, teacher, picks):
                         matched.gather(1, picks).sum(1)), dim=1).float()
 
 
-def _batch_rows(ids, maps, components, batch_size, k):
+_REPLAY = ("quota_dropped", "replacements", *(f"map{i}_picks" for i in range(4)))
+
+
+def _replay_rows(scores, picks, *, score_merge, audit, indices, name):
+    """Check ordered TPU choices against host replay outside the timed evaluation.
+
+    A suppressed site here is an *original* top-18 site missing from the final union.
+    The same site proposed by multiple maps only counts once. Keep IDs for auditing.
+    """
+    from patch_selection import select_per_map_nms_batched, select_score_merge
+
+    if score_merge:
+        expected, owners = select_score_merge(scores, 72, _GRID, 2, return_maps=True)
+    else:
+        expected = select_per_map_nms_batched(scores, 72, _GRID, 2)
+        owners = (torch.arange(72) // 18).expand_as(expected)
+    if not torch.equal(picks, expected):
+        raise ValueError(f"Ordered selection disagrees with host replay for {name}")
+    allocations = (owners[:, :, None] == torch.arange(4)).sum(1)
+    if not (allocations == 18).all():
+        raise ValueError(f"Expected 18 picks per map for {name}")
+    slots = scores.argsort(dim=-1, descending=True, stable=True)[:, :, :18].flatten(1)
+    rows = []
+    for index, score, initial, actual, order in zip(
+            indices, scores, slots.tolist(), picks.tolist(), owners.tolist(), strict=True):
+        dropped = sorted(set(initial) - set(actual))
+        added = sorted(set(actual) - set(initial))
+        rows.append((len(dropped), len(added)))
+        audit.write(json.dumps(dict(
+            image=int(index), method=name, maps_sha256=hashlib.sha256(score.contiguous().numpy()).hexdigest(),
+            dropped=dropped, replacements=added, selected=actual, owners=order,
+        ), separators=(",", ":")) + "\n")
+    return torch.cat((torch.tensor(rows), allocations), dim=1).float()
+
+
+def _batch_rows(ids, maps, components, batch_size, k, *, audit=None, indices=None, score_merge=False):
     # stage2_spacing imports the transfer CLI. Import its CPU helper only at runtime.
     from stage2_spacing import fallback_counts
 
@@ -80,6 +119,10 @@ def _batch_rows(ids, maps, components, batch_size, k):
             values = torch.cat((values, recall._map_diagnostics(scores[:n], k)), dim=1)
             if len(heads) == len(QUOTA_SOURCES):
                 values = torch.cat((values, _quota_rows(scores[:n], teacher, picks)), dim=1)
+                if audit is not None:
+                    replay = _replay_rows(scores[:n], picks, score_merge=score_merge, audit=audit,
+                                          indices=indices, name=name)
+                    values = torch.cat((values, replay), dim=1)
         yield name, values
 
 
@@ -111,14 +154,15 @@ def _summarize(table, k):
         for key, column in zip(_MAPS, diagnostics.T, strict=True):
             counts[f"spatial_{key}"] = column.long().tolist() if key == "peak_collision" else column.tolist()
     if table.size(1) > end:
-        for key, column in zip(_QUOTA, table[:, end:].long().T, strict=True):
+        fields = _QUOTA if table.size(1) == end + len(_QUOTA) else _QUOTA + _REPLAY
+        for key, column in zip(fields, table[:, end:].long().T, strict=True):
             counts[f"spatial_{key}"] = column.tolist()
             scores[f"spatial_{key.removesuffix('_hits')}_pct"] = 100 * column.sum().item() / sites
     return scores, counts
 
 
 @torch.no_grad()
-def evaluate_spatial(model, ctx, root, batch_size, workers, k):
+def evaluate_spatial(model, ctx, root, batch_size, workers, k, *, audit_dir=None):
     """Run the full, padded ADE validation pass on every rank without extraction.
 
     Return (scores, counts) keyed by policy_kK on rank zero and None elsewhere.
@@ -140,22 +184,30 @@ def evaluate_spatial(model, ctx, root, batch_size, workers, k):
 
     owners = torch.zeros(n, 1, dtype=torch.float32)
     width = len(_MAPS) + (len(_QUOTA) if len(heads) == len(QUOTA_SOURCES) else 0)
+    if audit_dir is not None:
+        if len(heads) != len(QUOTA_SOURCES) or k != 72:
+            raise ValueError("Merge replay requires the 72-patch quota study")
+        width += len(_REPLAY)
     tables = {name: torch.zeros(n, len(_COUNTS) + (width if name in heads else 0),
                                 dtype=torch.float32) for name in policies}
-    for step, (images, indices, components) in enumerate(loader):
-        start = step * batch_size * ctx.world_size + ctx.rank
-        expected = start + torch.arange(batch_size) * ctx.world_size
-        if (len(images) != batch_size or len(components) != batch_size
-                or not torch.equal(torch.as_tensor(indices), expected)):
-            raise ValueError("Expected full, unshuffled ADE validation batches including padding")
-        # Every rank selects the same static batch shape, even for an all-padding tail.
-        with amp_autocast(ctx.device):
-            ids, maps = model.spatial_selections(images.to(ctx.device), k)
-        rows = expected[expected < n]
-        if len(rows):
-            owners[rows] += 1
-            for name, values in _batch_rows(ids, maps, components[:len(rows)], batch_size, k):
-                tables[name][rows] = values
+    sink = (audit_dir / f"selections-{ctx.rank}.jsonl").open("x") if audit_dir is not None else nullcontext()
+    with sink as audit:
+        for step, (images, indices, components) in enumerate(loader):
+            start = step * batch_size * ctx.world_size + ctx.rank
+            expected = start + torch.arange(batch_size) * ctx.world_size
+            if (len(images) != batch_size or len(components) != batch_size
+                    or not torch.equal(torch.as_tensor(indices), expected)):
+                raise ValueError("Expected full, unshuffled ADE validation batches including padding")
+            # Every rank selects the same static batch shape, even for an all-padding tail.
+            with amp_autocast(ctx.device):
+                ids, maps = model.spatial_selections(images.to(ctx.device), k)
+            rows = expected[expected < n]
+            if len(rows):
+                owners[rows] += 1
+                for name, values in _batch_rows(ids, maps, components[:len(rows)], batch_size, k,
+                                                audit=audit, indices=rows,
+                                                score_merge=getattr(model, 'score_merge', False)):
+                    tables[name][rows] = values
 
     # A single rank owns each row, so all small integer counts remain exact in FP32.
     local = torch.cat((owners, *tables.values()), dim=1)

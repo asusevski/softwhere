@@ -1435,6 +1435,10 @@ to see how much of the gap remains. Use `--stdout` to rerun the analysis
 without replacing the report. Pass `--pr24 DIR --pr25 DIR` to also check
 the matching historical controls when those study directories are available.
 
+### Frozen score-order replay
+
+[Compare sequential and score-prioritized suppression](docs/score-merge.md) on the eight frozen heads. Both policies choose exactly 18 sites per map at distance 2. The optional `--score-merge` applies only to the learned selectors during replay.
+
 ### Quota-aware teacher distillation at 72 patches
 
 Compare two assignments of the same 72 non-overlapping teacher peaks with

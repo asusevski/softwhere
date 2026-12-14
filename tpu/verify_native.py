@@ -58,6 +58,24 @@ def check_coverage(ctx):
     print(f"Coverage value and gradients verified rank={ctx.rank}", flush=True)
 
 
+def check_score_merge(ctx):
+    from patch_selection import select_score_merge
+
+    rng = torch.Generator().manual_seed(5400 + ctx.rank)
+    compiled = CompiledNMS()
+    for maps in (torch.randint(10, (16, 4, 1369), generator=rng).float(),
+                 torch.rand(16, 4, 1369, generator=rng)):
+        maps[0].zero_()
+        maps[1].fill_(1.)
+        maps[1, 3, -1] += torch.finfo(maps.dtype).eps
+        expected, owners = select_score_merge(maps, 72, 37, return_maps=True)
+        assert expected[1, 0] == 1368 and owners[1, 0] == 3
+        assert ((owners[:, :, None] == torch.arange(4)).sum(1) == 18).all()
+        actual = compiled(maps.to(ctx.device), 72, 37, 2, score_merge=True)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    print(f"PASS rank={ctx.rank} compiled score merge and host choices", flush=True)
+
+
 def check_quota(ctx):
     """Verify both CPU assignments and the device loss and gradient against dense FP64 KL."""
     from stage2_model import quota_kl, quota_teacher_ids
@@ -167,6 +185,7 @@ if __name__ == "__main__":
     parser.add_argument("--deterministic-knn", action="store_true", help="Verify both tiled search shapes")
     parser.add_argument("--coverage-study", action="store_true",
                         help="Verify the 72-patch teacher coverage loss and selector gradient")
+    parser.add_argument("--score-merge", action="store_true", help="Check compiled score order and quotas")
     parser.add_argument("--quota-study", action="store_true",
                         help="Verify rank and spatial quotas, losses and selector gradients")
     parser.add_argument("--sparsity-study", action="store_true",
@@ -178,6 +197,8 @@ if __name__ == "__main__":
     try:
         if args.coverage_study:
             check_coverage(context)
+        if args.score_merge:
+            check_score_merge(context)
         if args.quota_study:
             check_quota(context)
         check_kernels(context, compile_nms=args.compile, deterministic=args.deterministic_knn,
