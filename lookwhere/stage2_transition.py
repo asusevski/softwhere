@@ -30,8 +30,8 @@ from wandb_xprof import (
 HERE = Path(__file__).resolve().parent
 
 
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def replay_parser(description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--source", required=True, type=Path, help="Completed three-epoch arm directory")
     parser.add_argument("--output", required=True, type=Path, help="Fresh output directory")
     parser.add_argument("--root", type=Path, default=HERE.parent / "Open-TokenLearner/data/imagenette2-320")
@@ -40,6 +40,11 @@ def parse_args(argv=None):
     parser.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--workers", type=int, default=4)
+    return parser
+
+
+def parse_args(argv=None, *, parser=None):
+    parser = parser or replay_parser(__doc__)
     args = parser.parse_args(argv)
     if args.batch_size < 1 or args.workers < 0:
         parser.error("Need positive batch size and nonnegative workers")
@@ -80,8 +85,16 @@ def check_replay(source, imagenette, ade):
             raise ValueError(f"37x37 replay failed for {key}: expected {saved}, got {value}")
 
 
+def pad_images(images, size):
+    """Keep a static batch shape for the model, leaving row indices unpadded."""
+    if len(images) == size:
+        return images
+    pad = images[-1:].expand(size - len(images), *images.shape[1:])
+    return torch.cat((images, pad))
+
+
 @torch.no_grad()
-def measure(model, loader, ctx, *, classify, profile=None, tracker=None):
+def measure(model, loader, ctx, *, classify, profile=None, tracker=None, transport=None, digest=None):
     """Return one row per true image in split order, with paired measurements."""
     n = len(loader.dataset)
     size = loader.batch_size
@@ -103,14 +116,21 @@ def measure(model, loader, ctx, *, classify, profile=None, tracker=None):
                 rows = rows[rows < n]
                 if not torch.equal(rows, torch.as_tensor(indices)[:len(rows)]):
                     raise ValueError("Expected unshuffled distributed validation order")
-                if len(images) < size:
-                    pad = images[-1:].expand(size - len(images), *images.shape[1:])
-                    images = torch.cat((images, pad))
+                images = pad_images(images, size)
             with scope("transition_transfer"):
-                images = images.to(ctx.device)
+                if transport is None:
+                    images = images.to(ctx.device)
+                else:
+                    images = transport.normalize(transport.copy(images))
             with scope("transition_paired_forward"):
                 batch = paired_forward(model, images, classify=classify)
             with scope("transition_rows"):
+                if digest is not None:
+                    # Only real rows participate. Hash ordered IDs, KL and predictions
+                    # before reducing to hit counts, which can hide selection changes.
+                    digest.update(rows.numpy().tobytes())
+                    for key in sorted(batch):
+                        digest.update(batch[key][:len(rows)].numpy().tobytes())
                 if classify:
                     values = classification_rows({k: v[:len(indices)] for k, v in batch.items()}, targets)
                 else:
@@ -133,7 +153,7 @@ def measure(model, loader, ctx, *, classify, profile=None, tracker=None):
             for key, col in zip(keys, gathered[:, 1:].T, strict=True)}, seconds
 
 
-def evaluate(args, ctx):
+def prepare_replay(args, ctx):
     source = json.loads((args.source / "metrics.json").read_text())
     previous = source["config"]
     seed, arm = previous["seed"], previous["arm"]
@@ -162,6 +182,12 @@ def evaluate(args, ctx):
         args.output.mkdir(parents=True, exist_ok=False)
     if ctx.enabled:
         dist.barrier()
+    return source, config, model, val, masks
+
+
+def evaluate(args, ctx):
+    source, config, model, val, masks = prepare_replay(args, ctx)
+    seed, arm = config["seed"], config["arm"]
     name = f"transition-{arm}-seed{seed}"
     with init_wandb_run(name=name, job_type="transition", device=ctx.device, config=config,
                         tags=["imagenette", "ade20k", arm], enabled=ctx.is_main) as run:
@@ -182,25 +208,30 @@ def evaluate(args, ctx):
                       ade_images_per_second=len(masks.dataset) / t2)
         result = dict(config=config, history=source["history"][:2], timing=timing, summary=summary,
                       imagenette=imagenette, ade=ade, wandb_url=run.url if is_wandb_active(run) else None)
-        path = args.output / "metrics.json"
-        path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
-        print(f"Saved {path} {summary}", flush=True)
-        flat = {f"timing/{key}": value for key, value in timing.items()}
-        for key, value in summary.items():
-            if isinstance(value, dict):
-                flat.update({f"probe/{key}_{k}": v for k, v in value.items()})
-            else:
-                flat[f"probe/{key}"] = value
-        profile.log_to_wandb(run, perf_tracker=tracker, title=name, extra_metrics=flat)
-        if is_wandb_active(run):
-            run.summary.update(flat)
-            run.save(str(path), base_path=str(args.output), policy="now")
-            for key, title, unit in (("kl", "Imagenette teacher KL", "Nats per image"),
-                                     ("recall", "ADE small-component recall", "Recall (%)")):
-                log_bar_comparison(run, chart_key=f"comparison/{key}", table_key=f"comparison/{key}_values",
-                                   title=title, ylabel=unit, labels=["18×18", "37×37"],
-                                   values=[summary[key]["at18"], summary[key]["at37"]],
-                                   out_path=args.output / f"{key}.png")
+        save_replay(args.output, result, run, profile, tracker, name)
+
+
+def save_replay(output, result, run, profile, tracker, name):
+    summary, timing = result["summary"], result["timing"]
+    path = output / "metrics.json"
+    path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    print(f"Saved {path} {summary}", flush=True)
+    flat = {f"timing/{key}": value for key, value in timing.items()}
+    for key, value in summary.items():
+        if isinstance(value, dict):
+            flat.update({f"probe/{key}_{k}": v for k, v in value.items()})
+        else:
+            flat[f"probe/{key}"] = value
+    profile.log_to_wandb(run, perf_tracker=tracker, title=name, extra_metrics=flat)
+    if is_wandb_active(run):
+        run.summary.update(flat)
+        run.save(str(path), base_path=str(output), policy="now")
+        for key, title, unit in (("kl", "Imagenette teacher KL", "Nats per image"),
+                                 ("recall", "ADE small-component recall", "Recall (%)")):
+            log_bar_comparison(run, chart_key=f"comparison/{key}", table_key=f"comparison/{key}_values",
+                               title=title, ylabel=unit, labels=["18×18", "37×37"],
+                               values=[summary[key]["at18"], summary[key]["at37"]],
+                               out_path=output / f"{key}.png")
 
 
 def main():
