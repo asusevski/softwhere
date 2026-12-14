@@ -49,6 +49,17 @@ def _collate(batch):
     return torch.stack(images), rows, components
 
 
+def validation_loader(ctx, root, batch_size, workers):
+    """Shard unshuffled validation rows, padding the last global batch with blanks."""
+    data = _Validation(root)
+    step = batch_size * ctx.world_size
+    rows = range(ctx.rank, math.ceil(len(data) / step) * step, ctx.world_size)
+    return DataLoader(data, sampler=rows, batch_size=batch_size, num_workers=workers,
+                      prefetch_factor=1 if workers else None,
+                      pin_memory=ctx.device.type == "cuda", collate_fn=_collate,
+                      generator=torch.Generator(device="cpu").manual_seed(42))
+
+
 def _selections(model, images, k):
     with torch.autocast(images.device.type, enabled=False):
         selected = model.selector(images, fp32_resize=True)
@@ -75,13 +86,8 @@ def evaluate_recall(model, ctx, root, batch_size, workers, k=72):
     """
     if model.training or batch_size < 1 or workers < 0 or type(k) is not int or not 1 <= k <= _GRID**2:
         raise ValueError("Expected an eval model, positive batch size and budget, and nonnegative workers")
-    data = _Validation(root)
-    step = batch_size * ctx.world_size
-    rows = range(ctx.rank, math.ceil(len(data) / step) * step, ctx.world_size)
-    loader = DataLoader(data, sampler=rows, batch_size=batch_size, num_workers=workers,
-                        prefetch_factor=1 if workers else None,
-                        pin_memory=ctx.device.type == "cuda", collate_fn=_collate,
-                        generator=torch.Generator(device="cpu").manual_seed(42))
+    loader = validation_loader(ctx, root, batch_size, workers)
+    data = loader.dataset
     # Small integer counts are exact in FP32, including the ownership sentinel.
     counts = torch.zeros(len(data), 4, dtype=torch.float32)
     for images, indices, components in loader:

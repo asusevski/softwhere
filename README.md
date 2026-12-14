@@ -980,6 +980,48 @@ batch to fit. Compare runs with the same settings and replica count.
   directory and `--resume <previous-output>/resume.pt`. Only the resumed
   segment gets a new profile. The metrics retain previous epoch measurements.
 
+### Does the 18→37 change itself affect selection?
+
+Use the saved epoch-two `resume.pt` and completed `metrics.json` from each
+three-epoch arm above. Replay both grids on the same frozen tokens with no
+optimizer steps. Run each training seed separately. Change `root` to the
+source directory for the next seed and choose a fresh `out`.
+
+```bash
+set -e
+root=personal/stage2-pilot
+out=personal/transition-seed42
+export WANDB_GROUP=transition-seed42 SOFTWHERE_XPROF=1 SOFTWHERE_XPROF_STEPS=5
+for arm in progressive fixed; do
+  ./tpu/run_tpu_dist.sh lookwhere/stage2_transition.py \
+    --source "$root/$arm" --output "$out/$arm" --batch-size 16 --workers 4
+done
+```
+
+The probe checks the split IDs, initialization hashes and saved training
+history. It requires the 37×37 top-1, component recall and frozen NMS recall
+to match the saved epoch-two scores. It also checks every mask's eligible
+component and NMS hit counts. Use the original hardware and batch size for
+replay. A mismatch stops the comparison.
+
+Each new `metrics.json` includes both grids per image, in validation order.
+Read differences as 37 minus 18. The two primary measures per progressive
+checkpoint are mean teacher-to-student spatial KL on Imagenette (nats per
+image, lower is better) and pooled small-component recall on ADE20K
+(percentage points, higher is better). For each checkpoint, 20,000 paired
+whole-image resamples give 97.5% intervals per measure with a Bonferroni
+adjustment across the pair. They describe image uncertainty conditional on
+the weights. The fixed-trained controls, top-1 changes, patch overlap and
+regions gained or lost in crowded scenes are descriptive. This replay
+isolates sensitivity to the grid at evaluation time. It cannot establish
+how a different training schedule would perform.
+
+Timing covers both grids together per unique image, including loading,
+transfer, selection, compilation, profiling and the final reduction.
+XProf samples rank zero during Imagenette after three warm-up batches.
+ADE skips the classifier. W&B records both grid scores, charts, timings,
+the profile and the per-image JSON. No new weights are produced.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:
