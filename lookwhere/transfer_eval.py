@@ -289,6 +289,28 @@ def _shard_directory(output, scratch, ctx):
     return scratch
 
 
+def log_transfer_scores(run, results, task, budgets, output, *, architecture="ViT-B/14", reference="lookwhere"):
+    run.log({f"eval/{key}/{metric}": value for key, row in results.items()
+             for metric, value in row.items()})
+    metric = "ImageNet-HR image" if task == "hr" else "ADE20K sampled patch"
+    charts = [("top1_pct", "top1", "top-1", "Accuracy (%)")]
+    if task == "ade":
+        charts.append(("sample_miou_pct", "miou", "mIoU", "Sampled mIoU (%)"))
+    # Compare methods within budget only.
+    for k in budgets:
+        keys = [key for key in results if key.endswith(f"_k{k}")]
+        for field, prefix, label, axis in charts:
+            table = "scores" if prefix == "top1" else "miou_scores"
+            log_bar_comparison(
+                run, chart_key=f"transfer/{prefix}_k{k}", table_key=f"transfer/{table}_k{k}",
+                title=f"{metric} {label} · {architecture} · {k} patches", ylabel=axis,
+                labels=keys, values=[results[key][field] for key in keys],
+                baseline_value=results[f"{reference}_k{k}"][field] if reference else None,
+                baseline_label="Random baseline" if reference == "random" else "LookWhere baseline",
+                out_path=output / f"{prefix}_k{k}.png",
+            )
+
+
 def run_eval(args, ctx):
     compare = getattr(args, "compare_knn", False)
     coverage = getattr(args, "coverage_study", False)
@@ -492,24 +514,7 @@ def run_eval(args, ctx):
                         values=[row["speedup"] for row in results.values()], out_path=args.output / "speedup.png",
                     )
             elif is_wandb_active(run):
-                run.log({f"eval/{key}/{metric}": value for key, row in results.items()
-                         for metric, value in row.items()})
-                metric = "ImageNet-HR image" if args.task == "hr" else "ADE20K sampled patch"
-                charts = [("top1_pct", "top1", "top-1", "Accuracy (%)")]
-                if args.task == "ade":
-                    charts.append(("sample_miou_pct", "miou", "mIoU", "Sampled mIoU (%)"))
-                # Each metric and budget gets its own LookWhere reference.
-                for k in args.budgets:
-                    keys = [key for key in results if key.endswith(f"_k{k}")]
-                    for field, prefix, label, axis in charts:
-                        table = "scores" if prefix == "top1" else "miou_scores"
-                        log_bar_comparison(
-                            run, chart_key=f"transfer/{prefix}_k{k}", table_key=f"transfer/{table}_k{k}",
-                            title=f"{metric} {label} · ViT-B/14 · {k} patches", ylabel=axis,
-                            labels=keys, values=[results[key][field] for key in keys],
-                            baseline_value=results[f"lookwhere_k{k}"][field],
-                            out_path=args.output / f"{prefix}_k{k}.png",
-                        )
+                log_transfer_scores(run, results, args.task, args.budgets, args.output)
             profile.log_to_wandb(run, perf_tracker=tracker, title=name)
     finish_distributed_run(ctx)
 

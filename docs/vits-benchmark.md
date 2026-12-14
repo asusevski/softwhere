@@ -1,6 +1,6 @@
 # ViT-S/14 frozen-feature benchmark
 
-**Status — blocked on weights and evaluation.** The inspected [LookWhere source][upstream]
+**Matched weights and reference activations are still required.** The inspected [LookWhere source][upstream]
 and [weight release][weights] provide a ViT-S training configuration but no matched
 trained ViT-S selector and extractor or complete Table 12 kNN evaluator. The
 [downstream loader](../lookwhere/modeling.py) builds ViT-B/14 with a 154 px,
@@ -63,7 +63,7 @@ pins. Check `verified_data_pins` to see which expected hashes matched.
 **Exit 1** reports missing, invalid or mismatched inputs in `input_errors`.
 The data audit works even without weights. Omit the first pair of flags to
 inventory the data alone and expect the checkpoint error. `benchmark_ready`
-stays false because this checkout lacks a ViT-S evaluation path.
+stays false in this input audit. Use the separate evaluator and source parity gate below.
 
 ### Matched checkpoint
 
@@ -159,16 +159,61 @@ resolves them.
    [correct / valid queries](../lookwhere/transfer_scores.py) per task and
    budget. Check changed predictions against CPU because near ties can move.
 
-[Transfer evaluation](../lookwhere/transfer_eval.py) labels runs ViT-B, sizes
-Stage 2 storage for width 768 and normally loads an extra
-[SoftWhere head](../lookwhere/transfer_features.py). The default search can
-use `torch.topk` ties. The evaluator does not consume this manifest, verify
-the raw inputs or record every sampled coordinate. Before a ViT-S run, verify
-the converted selector maps, prefix, selected IDs, CLS and patch features
-against source outputs. Bind the actual evaluation rows to the reviewed
-manifest, check full counts without `--limit` and record the code, environment,
-precision, seeds and checkpoint hashes. Stop on drift. Even a passing local
-comparison remains conditional on these evaluation choices.
+## Run the frozen four-chip study
+
+The [registered control comparison](vits-controls.md) uses the native register
+prefix of the public DINOv2-S extractor. Both policies see the same input.
+The regular grid uses the existing cell centers. The random control uses
+a CPU permutation keyed by seed, task and global row. Each budget takes a
+prefix of that permutation. Controls have no trained selector. They cannot
+answer whether LookWhere or SoftWhere achieves Table 12.
+
+On the existing four-chip host, stage the PR #29 datasets and the pinned
+control file once. Set up W&B via the ignored environment. Choose a fresh
+group for each launch. The launcher checks the study lock, separate scratch
+and data volumes, free space, checkpoint, manifest and both label hashes.
+
+```bash
+uv sync --frozen --extra tpu
+mkdir -p personal
+uv run --no-sync hf download timm/vit_small_patch14_reg4_dinov2.lvd142m model.safetensors \
+  --revision c04b5193082a8d5b0c4856c7937384a48136c5de --local-dir personal/vits-control
+export WANDB_MODE=online WANDB_GROUP="vits-$(git rev-parse --short=7 HEAD)"
+./tpu/run_vits_study.sh --checkpoint personal/vits-control/model.safetensors
+uv run --no-sync python -m lookwhere.vits_stats "personal/$WANDB_GROUP"
+```
+
+The two jobs run consecutively with all four chips. The static 384-wide
+banks live on boot scratch until scoring finishes. Profiling uses a separate
+post-scoring replay. The private `audit.rows.json` binds each decoded example
+to its reviewed image bytes, label set, mask and sampled coordinates. Keep
+it on the host. The aggregate `audit.json` retains the original audit
+findings, including the nine cross-split JPEGs. The launcher only accepts
+the reviewed manifest. Report the full split and leave-nine-out analysis
+separately. Use the same evaluation data for repeated development studies
+and reserve new examples for independent confirmation.
+
+For an actual joint checkpoint, run a new group and supply an independently
+exported source parity fixture. Add the fixture's `parity_sha256` to the
+provenance JSON. The fixture is a weights-only PyTorch dictionary with the
+checkpoint SHA-256 string at `checkpoint_sha256`, normalized FP32 inputs
+`images` [B,3,518,518], `prefix` [B,5,384], raw `scores` [B,1369] and, for each
+K in 16, 72 and 128, int64 `ids_kK` [B,K], FP32 `cls_kK` [B,384] and
+`patches_kK` [B,K,384]. Replace K with the integer, e.g. `ids_k72`.
+Verify IDs exactly and compare FP32 outputs on CPU with absolute and relative
+tolerances of 1e-4. Document the independent source and its conversion process.
+The fixture checks numerical agreement on those inputs only.
+
+```bash
+export WANDB_GROUP="vits-$(git rev-parse --short=7 HEAD)-matched"
+./tpu/run_vits_study.sh --mode matched --checkpoint "$PAIR" \
+  --provenance "$PROVENANCE" --parity "$PARITY"
+uv run --no-sync python -m lookwhere.vits_stats "personal/$WANDB_GROUP"
+```
+
+Report the matched arm by itself and retain the declared origin. The
+benchmark remains conditional on source provenance, local protocol choices
+and independent evaluation. No matched weights are included in this repo.
 
 ## Alternative if author weights remain unavailable
 

@@ -199,7 +199,7 @@ def audit(args):
         "input_errors": errors,
         "expected_images": EXPECTED,
         "target": "LookWhere Table 12, ViT-S/14, stop-gradient, 400 epochs",
-        "evaluator": "ViT-B only",
+        "evaluator": "input audit only",
         "benchmark_ready": False,
     }
     try:

@@ -103,8 +103,9 @@ def _reference(features, labels, config, scores, rows):
 
 def score_policies(paths, features, config, ctx):
     """Assign whole policies to chips. Drop global sampler padding before forming banks."""
-    budget, = config["budgets"]
-    keys = [f"{name}_k{budget}" for name in config["methods"]]
+    keys = [f"{name}_k{budget}" for budget in config["budgets"] for name in config["methods"]]
+    if not keys or len(set(keys)) != len(keys):
+        raise ValueError("Expected distinct nonempty scoring policies")
     parts = ([torch.load(p, weights_only=True, mmap=True, map_location="cpu") for p in paths]
              if ctx.enabled else [features])
 
