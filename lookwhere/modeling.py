@@ -64,7 +64,7 @@ class Extractor(nn.Module):
         self.to(device)
 
     def forward(self, x, selector_prefix_tokens, keep_patch_indices, return_only_cls=False,
-                keep_gate=None, *, return_sparse=False):
+                keep_gate=None, *, return_sparse=False, return_cls_and_sparse=False):
         x = self.model.patch_embed(x)  # (bs, num_patches, dim)
         x = x + self.model.pos_embed  # (bs, num_patches, dim)
 
@@ -88,6 +88,8 @@ class Extractor(nn.Module):
         x = self.model.blocks(x)
         x = self.model.norm(x)
 
+        if return_cls_and_sparse:
+            return x[:, 0, :], x[:, num_prefix:, :]
         if return_only_cls:
             return x[:, 0, :]
         

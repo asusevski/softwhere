@@ -42,6 +42,7 @@ def validate_sources(sources, *, coverage=False, quota=False, task_gradient=Fals
         assignment = {"q": "rank", "s": "spatial"}.get(name[0])
         weight = 0.1 if name.startswith("c") or assignment else 0.0
         if (provenance["arm"] != "fixed" or provenance["seed"] != int(name[1:])
+                or "lambda_cls" in provenance or "lambda_pat" in provenance
                 or provenance["foveas"] != 4 or provenance["nms_distance"] != 2
                 or provenance.get("stop_task_gradient", False) is not name.startswith("t")
                 or provenance["map_weight"] != 1

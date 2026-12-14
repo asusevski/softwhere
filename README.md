@@ -918,6 +918,14 @@ family. Reusing the same split and seed limits generalization.
 
 ## Stage 2 curriculum pilot
 
+For controlled fixed-resolution studies, see the [task-gradient comparison](docs/task-gradient.md)
+and [independent feature distillation protocol](docs/feature-distillation.md).
+In the Stage 2 trainer, `--lambda-cls` adds CLS cosine distance and `--lambda-pat`
+adds patch MSE on a common spatial grid. Both default to zero. Select one
+at a time, keeping cross-entropy and map KL active. The distillation launcher
+trains 18 fresh fits, including a repeat control for each seed, and runs four
+full transfer evaluations on the existing four-chip host.
+
 Does pooling the selector logits early help classification or coverage of small
 regions? Experiment 3 compares a fixed 37×37 grid with 6→18→37. Jointly train
 the four-map v10 head, ViT-B/14 extractor and a ten-class linear classifier.

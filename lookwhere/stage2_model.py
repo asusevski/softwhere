@@ -1,5 +1,6 @@
 """Stage 2 pilot: joint v10 selection and extraction with a frozen LookWhere teacher."""
 
+from contextlib import nullcontext
 from functools import cache
 import hashlib
 import math
@@ -10,6 +11,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from device_utils import load_state_dict_cpu
+from feature_losses import cls_loss, pat_loss, teacher_topk
 from modeling import LookWhereDownstream, TokenLearnerSelectorHead
 from patch_selection import CompiledNMS, native_selector, select_per_map_nms_batched
 from softwhere_experiment_utils import DEFAULT_HIGH_RES, PATCH_SIZE
@@ -158,8 +160,15 @@ class Stage2Model(nn.Module):
                 logits = pool @ logits @ pool.T
             return (F.softplus(logits) + 1e-6).flatten(2)
 
-    def forward(self, images, resolution, *, coverage=False, coverage_assignment=None):
-        """Return logits and spatial KL, optionally adding the training-only peak KL."""
+    def forward(self, images, resolution, *, coverage=False, coverage_assignment=None,
+                feature_teacher=None, distill_patches=False, profile=None):
+        """Return logits and spatial KL, plus the active auxiliary loss during training."""
+        if distill_patches and feature_teacher is None:
+            raise ValueError("Patch distillation requires a frozen teacher")
+        if feature_teacher is not None and (
+                not self.training or feature_teacher.training or self.stop_task_gradient or coverage
+                or self.native_nms or self.fresh_head or self.foveas != 4 or self.k != 72 or resolution != _GRID):
+            raise ValueError("Feature distillation requires a frozen eval teacher and warm fixed S4 host NMS")
         if coverage_assignment is not None and not coverage:
             raise ValueError("Quota assignment requires coverage training")
         if coverage and (not self.training or self.native_nms or self.fresh_head
@@ -182,10 +191,13 @@ class Stage2Model(nn.Module):
                 # The trainer always checks KL, including with zero KL weight.
                 map_kl = map_kl.masked_fill(~valid, torch.nan)
             else:
-                if coverage:
-                    # Share the host transfer, but suppress the teacher independently.
+                if coverage or feature_teacher is not None:
+                    # Share the host transfer, but select the teacher independently.
                     host = torch.cat((maps.detach(), teacher["selector_map"][:, None]), dim=1).cpu()
                     cpu_maps, cpu_teacher = host.split((self.foveas, 1), dim=1)
+                else:
+                    cpu_maps = maps.detach().cpu()
+                if coverage:
                     if not torch.isfinite(cpu_teacher).all():
                         raise ValueError("Nonfinite coverage teacher scores")
                     peaks = select_per_map_nms_batched(cpu_teacher, self.k, _GRID, min_dist=2)
@@ -194,8 +206,6 @@ class Stage2Model(nn.Module):
                     else:
                         assigned = quota_teacher_ids(peaks, coverage_assignment)
                         peak_kl = quota_kl(maps, assigned.to(images.device))
-                else:
-                    cpu_maps = maps.detach().cpu()
                 if not torch.isfinite(cpu_maps).all():
                     raise ValueError("Nonfinite Stage 2 selection scores")
                 ids = select_per_map_nms_batched(cpu_maps, self.k, _GRID, min_dist=2).to(images.device)
@@ -204,10 +214,26 @@ class Stage2Model(nn.Module):
                 # Cut only the CE path into the head. Keep the identical forward
                 # multiplier and the extractor's gradients through its embeddings.
                 gate = gate.detach()
-        cls = self.extractor(
-            images, teacher["prefix_tokens"], ids, return_only_cls=True, keep_gate=gate,
-        )
+        if feature_teacher is not None:
+            with torch.no_grad(), (profile.record_scope("stage2_teacher") if profile else nullcontext()):
+                teacher_ids = teacher_topk(cpu_teacher[:, 0], self.k).to(images.device)
+                target = feature_teacher(images, teacher["prefix_tokens"], teacher_ids,
+                                         return_only_cls=not distill_patches, return_sparse=distill_patches)
+        if distill_patches:
+            cls, patches = self.extractor(images, teacher["prefix_tokens"], ids, keep_gate=gate,
+                                          return_cls_and_sparse=True)
+        else:
+            cls = self.extractor(
+                images, teacher["prefix_tokens"], ids, return_only_cls=True, keep_gate=gate,
+            )
         logits = self.classifier(cls).float()
+        if feature_teacher is not None:
+            if distill_patches:
+                with profile.record_scope("stage2_interpolation") if profile else nullcontext():
+                    feature_loss = pat_loss(patches, ids, target, teacher_ids)
+            else:
+                feature_loss = cls_loss(cls, target)
+            return logits, map_kl, feature_loss
         if self.native_nms and not self.training:
             # Validation checks logits instead of the training KL.
             logits = logits.masked_fill(~valid, torch.nan)

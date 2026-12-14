@@ -10,6 +10,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
+from distillation_protocol import feature_weights
 from modeling import LookWhereDownstream, TokenLearnerSelectorHead
 from patch_selection import CompiledNMS, native_selector, select_per_map_nms_batched, select_score_merge
 from softwhere_experiment_utils import DEFAULT_HIGH_RES
@@ -102,6 +103,14 @@ def _source(folder, checkpoint_hash):
                 or config.get("compile") or "final_grid" in config):
             raise ValueError("Invalid Stage 2 stop_task_gradient")
         info["stop_task_gradient"] = True
+    cls, pat = feature_weights(config)
+    if cls or pat:
+        if (info["arm"] != "fixed" or epochs != 3 or info["foveas"] != 4 or info["map_weight"] != 1
+                or info["nms_distance"] != 2 or config.get("k") != 72 or info.get("transport") != "fp32"
+                or config.get("compile") or config.get("native_nms")
+                or {"coverage_weight", "stop_task_gradient", "head_init", "final_grid"}.intersection(config)):
+            raise ValueError("Invalid Stage 2 feature-distillation settings")
+        info.update(lambda_cls=cls, lambda_pat=pat)
     path = folder / "weights.pt"
     info["weights_sha256"] = _sha256(path)
     if report.get("checkpoint_sha256") != info["weights_sha256"]:

@@ -1,7 +1,7 @@
 """Stage 2 pilot on Imagenette. Compare three equal curriculum phases to fixed 37."""
 
 import argparse
-from copy import copy
+from copy import copy, deepcopy
 import hashlib
 import json
 import math
@@ -33,6 +33,12 @@ from wandb_xprof import (
 
 HERE = Path(__file__).resolve().parent
 PARTS = ("head", "extractor", "classifier")
+FEATURE_FIELDS = ("cls_loss", "pat_loss", "weighted_cls_loss", "weighted_pat_loss")
+
+
+def _valid_feature_weights(cls, pat):
+    return (all(type(w) in (int, float) and math.isfinite(w) and w >= 0 for w in (cls, pat))
+            and not (cls and pat))
 
 
 def _fixed_pilot(args):
@@ -67,6 +73,10 @@ def parse_args(argv=None):
                         help="Weight on spatial KL in CE + weight * KL (0 trains with CE alone)")
     parser.add_argument("--stop-task-gradient", action="store_true",
                         help="Train the selector head from map KL alone while CE trains the extractor and classifier")
+    parser.add_argument("--lambda-cls", type=float, default=0.0,
+                        help="Weight on frozen LookWhere CLS cosine distance")
+    parser.add_argument("--lambda-pat", type=float, default=0.0,
+                        help="Weight on dense interpolated LookWhere patch MSE")
     parser.add_argument("--coverage-weight", type=float, choices=(0.0, 0.1), default=0.0,
                         help="Add teacher-peak coverage KL to the fixed, warm FP32 training objective")
     parser.add_argument("--coverage-assignment", choices=("rank", "spatial"),
@@ -78,6 +88,12 @@ def parse_args(argv=None):
     parser.add_argument("--final-grid", type=int, choices=(18, 37),
                         help="Branch from progressive epoch two. Validation always uses grid 37.")
     args = parser.parse_args(argv)
+    if not _valid_feature_weights(args.lambda_cls, args.lambda_pat):
+        parser.error("Use finite nonnegative --lambda-cls and --lambda-pat with at most one positive weight")
+    if (args.lambda_cls or args.lambda_pat) and (
+            not _fixed_pilot(args) or args.stop_task_gradient or args.coverage_weight):
+        parser.error("Feature distillation requires three fixed warm S4 epochs, FP32 transport, host NMS, "
+                     "active task gradients, unit map KL and no coverage")
     if args.compile and not args.native_nms:
         parser.error("--compile requires --native-nms")
     if args.coverage_assignment is not None and not args.coverage_weight:
@@ -144,6 +160,10 @@ def validate(model, loader, ctx):
 
 def _resume_config(config):
     """Treat a pre-transport checkpoint as FP32 only when both new fields are absent."""
+    if "lambda_cls" in config or "lambda_pat" in config:
+        cls, pat = config.get("lambda_cls"), config.get("lambda_pat")
+        if not _valid_feature_weights(cls, pat) or not (cls or pat):
+            raise ValueError("Invalid Stage 2 feature weights")
     if "stop_task_gradient" in config and config["stop_task_gradient"] is not True:
         raise ValueError("Invalid Stage 2 stop_task_gradient")
     if "transport" not in config and "batch_bytes" not in config and "batch_size" in config:
@@ -235,6 +255,10 @@ def restore(path, config, model, optimizer, scaler, ctx):
             type(row.get("coverage_kl")) not in (int, float) or not math.isfinite(row["coverage_kl"])
             for row in history):
         raise ValueError("Coverage resume requires finite coverage_kl history")
+    if "lambda_cls" in config and any(
+            type(row.get(key)) not in (float, int) or not math.isfinite(row[key])
+            for row in history for key in (*FEATURE_FIELDS, "head_grad_norm")):
+        raise ValueError("Feature distillation resume requires finite loss and head norm history")
     for name in PARTS:
         getattr(model, name).load_state_dict(state["weights"][name])
     optimizer.load_state_dict(state["optimizer"])
@@ -245,7 +269,12 @@ def restore(path, config, model, optimizer, scaler, ctx):
 
 def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile, *,
                 map_weight=1.0, coverage_weight=0.0, coverage_assignment=None, diagnostic_steps=None,
-                benchmark=False, transport=None, grad_head=None):
+                benchmark=False, transport=None, grad_head=None, feature_teacher=None,
+                lambda_cls=0.0, lambda_pat=0.0):
+    if (not _valid_feature_weights(lambda_cls, lambda_pat)
+            or bool(lambda_cls or lambda_pat) != (feature_teacher is not None)
+            or (feature_teacher is not None and (coverage_weight or map_weight != 1))):
+        raise ValueError("Expected one active feature loss per frozen teacher with unit map KL")
     if coverage_assignment is not None and coverage_weight != 0.1:
         raise ValueError("Quota assignment requires coverage weight 0.1")
     net.train()
@@ -264,6 +293,8 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
         fields.append("coverage_kl")
     if grad_head is not None:
         fields.append("head_grad_norm")
+    if feature_teacher is not None:
+        fields.extend(FEATURE_FIELDS)
     totals = torch.zeros(3 + len(fields), device=ctx.device)
     for i in range(steps):
         if benchmark and i == 3:
@@ -286,6 +317,9 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
                 if coverage_weight:
                     logits, kl, peak_kl = net(images, resolution, coverage=True,
                                               coverage_assignment=coverage_assignment)
+                elif feature_teacher is not None:
+                    logits, kl, feature_loss = net(images, resolution, feature_teacher=feature_teacher,
+                                                   distill_patches=bool(lambda_pat), profile=profile)
                 else:
                     logits, kl = net(images, resolution)
                 ce = F.cross_entropy(logits.float(), labels)
@@ -298,6 +332,9 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
                     loss = ce + map_weight * kl
                 if coverage_weight:
                     loss = loss + coverage_weight * peak_kl
+                if feature_teacher is not None:
+                    weighted = (lambda_cls or lambda_pat) * feature_loss
+                    loss = loss + weighted
             with profile.record_scope("stage2_backward"):
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
@@ -319,6 +356,10 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
                 metrics += (peak_kl.detach(),)
             if grad_head is not None:
                 metrics += (head_norm.detach(),)
+            if feature_teacher is not None:
+                raw, scaled = feature_loss.detach(), weighted.detach()
+                zero = torch.zeros_like(raw)
+                metrics += (raw, zero, scaled, zero) if lambda_cls else (zero, raw, zero, scaled)
             scores = torch.stack(metrics).float()
             totals += scores
         report = i % 25 == 0 or i + 1 == steps
@@ -426,6 +467,11 @@ def fit(args, ctx, model, train, val, config, run, name):
         transport = ImageTransport(config["transport"], ctx.device)
         transport.verify()
     model.stop_task_gradient = config.get("stop_task_gradient", False)
+    # Copy the original pretrained extractor before restoring any student state.
+    # Keep the eval-only copy outside the DDP module, optimizer and checkpoints.
+    feature_teacher = None
+    if "lambda_cls" in config:
+        feature_teacher = deepcopy(model.extractor).requires_grad_(False).eval()
     optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
                                   lr=args.lr, weight_decay=config["weight_decay"])
     scaler = make_grad_scaler(ctx.device)
@@ -447,6 +493,9 @@ def fit(args, ctx, model, train, val, config, run, name):
     # Instrument both matched FP32 arms, keeping legacy and coverage rows unchanged.
     if transport is not None and _fixed_pilot(args) and not args.coverage_weight:
         objective["grad_head"] = model.head
+    if feature_teacher is not None:
+        objective.update(feature_teacher=feature_teacher, lambda_cls=config["lambda_cls"],
+                         lambda_pat=config["lambda_pat"])
     if separate and len(train) < 8:
         raise ValueError("Separate profiling needs three warmup and five active training batches")
     tracker = StepPerfTracker(device=ctx.device, warmup_steps=3, sync_every=25)
@@ -560,9 +609,12 @@ def train_stage2(args, ctx):
     name = f"stage2-{args.arm}-seed{args.seed}-lambda{args.map_weight:g}"
     # Preserve legacy config and inputs unless explicitly selecting a new training mode.
     if (args.transport is not None or args.resume_output is not None
-            or args.coverage_weight or args.stop_task_gradient):
+            or args.coverage_weight or args.stop_task_gradient or args.lambda_cls or args.lambda_pat):
         config.update(transport=mode, batch_bytes=training_batch_bytes(mode, args.batch_size))
         name += f"-{mode}"
+    if args.lambda_cls or args.lambda_pat:
+        config.update(lambda_cls=args.lambda_cls, lambda_pat=args.lambda_pat)
+        name += f"-cls{args.lambda_cls:g}-pat{args.lambda_pat:g}"
     if args.stop_task_gradient:
         config["stop_task_gradient"] = True
         name += "-stop-task-gradient"
