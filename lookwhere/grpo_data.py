@@ -55,11 +55,17 @@ def imagenette(root: Path, split: str) -> _Imagenette:
     return dataset
 
 
-def epoch_indices(rank: int) -> tuple[list[int], list[bool]]:
+def epoch_order(seed: int = 42) -> torch.Tensor:
+    """Global row order before padding and sharding."""
+    rng = torch.Generator(device="cpu").manual_seed(seed)
+    return torch.randperm(_SIZES["train"], generator=rng, dtype=torch.int64, device="cpu")
+
+
+def epoch_indices(rank: int, seed: int = 42) -> tuple[list[int], list[bool]]:
     """Slice each 64-image step across four ranks. Mask the three repeated tail rows."""
     if type(rank) is not int or not 0 <= rank < 4:
         raise ValueError("Expected rank 0 through 3")
-    n = _SIZES["train"]
-    order = torch.randperm(n, generator=torch.Generator(device="cpu").manual_seed(42), device="cpu")
+    order = epoch_order(seed)
+    n = order.numel()
     slots = torch.arange(n + (-n % 64), device="cpu").reshape(-1, 4, 16)[:, rank].flatten()
     return order[slots.clamp_max(n - 1)].tolist(), (slots < n).tolist()

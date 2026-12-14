@@ -570,6 +570,8 @@ dense segmentation. Any `--limit` run is a smoke test.
 For the released LookThere checkpoint, see [frozen ImageNet-HR inference and policy comparisons](docs/lookthere-hr.md).
 For joint policy and extractor training, see the [four-weight GRPO sweep and matched K=128 / K=136 timings](docs/grpo-sweep.md).
 
+The [five classifier specialization controls](docs/classifier-controls.md) isolate selector, extractor and classifier updates at λ=0.2 across two seeds.
+
 For distributed validation, see the [rank ownership and checkpoint restart study](docs/distributed-restart.md).
 
 For the smaller architecture, see the [four-chip ViT-S/14 controls and matched evaluation](docs/vits-benchmark.md#run-the-frozen-four-chip-study).
