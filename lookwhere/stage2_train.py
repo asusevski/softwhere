@@ -46,6 +46,8 @@ def parse_args(argv=None):
     parser.add_argument("--batch-size", type=int, default=16, help="Per replica")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-5)
+    parser.add_argument("--map-weight", type=float, default=1.0,
+                        help="Weight on spatial KL in CE + weight * KL (0 trains with CE alone)")
     parser.add_argument("--epochs", type=int, default=3, help="Positive multiple of three")
     parser.add_argument("--resume", type=Path, help="Resume an epoch boundary in a new output directory")
     args = parser.parse_args(argv)
@@ -53,6 +55,8 @@ def parse_args(argv=None):
         args.head = None
     elif args.foveas != 4:
         parser.error("--foveas 2 or 8 requires --fresh-head")
+    if not math.isfinite(args.map_weight) or args.map_weight < 0:
+        parser.error("--map-weight must be finite and nonnegative")
     if args.epochs <= 0 or args.epochs % 3:
         parser.error("Specify complete, equal thirds with --epochs 3, 6, ...")
     if not 0 <= args.seed < 2**32:
@@ -113,7 +117,8 @@ def restore(path, config, model, optimizer, scaler, ctx):
     return history
 
 
-def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile):
+def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile, *,
+                map_weight=1.0):
     net.train()
     loader.sampler.set_epoch(epoch)
     batch = loader.batch_size * ctx.world_size
@@ -132,7 +137,13 @@ def train_epoch(net, loader, epoch, resolution, optimizer, scaler, ctx, run, tra
             with profile.record_scope("stage2_forward"), amp_autocast(ctx.device):
                 logits, kl = net(images, resolution)
                 ce = F.cross_entropy(logits.float(), labels)
-                loss = ce + kl
+                # Keep KL unweighted for reporting and the original graph at unit weight.
+                if map_weight == 0:
+                    loss = ce  # The straight-through gate still trains the selector.
+                elif map_weight == 1:
+                    loss = ce + kl
+                else:
+                    loss = ce + map_weight * kl
             with profile.record_scope("stage2_backward"):
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
@@ -184,7 +195,8 @@ def fit(args, ctx, model, train, val, config, run, name):
     with profile:
         for epoch in range(first, args.epochs):
             resolution = resolution_at(args.arm, epoch, args.epochs)
-            row = train_epoch(net, train, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile)
+            row = train_epoch(net, train, epoch, resolution, optimizer, scaler, ctx, run, tracker, profile,
+                              map_weight=config.get("map_weight", 1.0))
             started = time.perf_counter()
             val_hits = validate(model, val, ctx)
             ade = evaluate_recall(model, ctx, args.ade_root, args.batch_size, args.workers, k=config["k"])
@@ -249,11 +261,11 @@ def train_stage2(args, ctx):
                                     batch_size=args.batch_size, workers=args.workers, seed=args.seed,
                                     pin_memory=ctx.device.type == "cuda")
     config = dict(**info, arm=args.arm, seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
-                  world_size=ctx.world_size, k=72, lr=args.lr, weight_decay=0.01, map_weight=1.0,
+                  world_size=ctx.world_size, k=72, lr=args.lr, weight_decay=0.01, map_weight=args.map_weight,
                   workers=args.workers, device=ctx.device.type, grid=37, nms_distance=2, foveas=args.foveas,
                   steps_per_epoch=len(train), draws_per_epoch=len(train) * args.batch_size * ctx.world_size,
                   checkpoint_sha256=fingerprint(args.checkpoint))
-    name = f"stage2-{args.arm}-seed{args.seed}"
+    name = f"stage2-{args.arm}-seed{args.seed}-lambda{args.map_weight:g}"
     if args.fresh_head:
         # Record the actual initialized tensors before logging or restoring a resume.
         model = Stage2Model(args.checkpoint, None, ctx.device, len(info["classes"]), k=config["k"],

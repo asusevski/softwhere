@@ -32,6 +32,8 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", choices=("hr", "ade"), required=True)
     parser.add_argument("--output", type=Path, required=True, help="New directory shared by all ranks")
+    parser.add_argument("--shard-dir", type=Path,
+                        help="New temporary directory for single-host distributed feature shards")
     parser.add_argument("--checkpoint", type=Path, default=HERE / "lookwhere_dinov2.pt")
     parser.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
     parser.add_argument("--baseline", type=Path, help="Continued v10 head without coverage penalty")
@@ -179,9 +181,21 @@ def score_budgets(paths, features, config, ctx):
     return results, rows
 
 
+def _shard_directory(output, scratch, ctx):
+    """Keep durable reports on the data disk even when banks use local scratch."""
+    if scratch is None:
+        return output
+    if not ctx.enabled:
+        raise ValueError("--shard-dir requires distributed evaluation")
+    if ctx.is_main:
+        scratch.mkdir(parents=True, exist_ok=False)
+    return scratch
+
+
 def run_eval(args, ctx):
     if ctx.is_main:
         args.output.mkdir(parents=True, exist_ok=False)
+    shards = _shard_directory(args.output, getattr(args, "shard_dir", None), ctx)
     if ctx.enabled:
         dist.barrier()
     seed_all(args.seed, ctx.device)
@@ -217,7 +231,7 @@ def run_eval(args, ctx):
         if ctx.enabled:
             count = len(sampler) * ctx.world_size * len(keys) * len(args.budgets)
             needed = count * 768 * 4 * (10 if args.task == "ade" else 1)
-            if shutil.disk_usage(args.output).free < needed + 2 * 1024**3:
+            if shutil.disk_usage(shards).free < needed + 2 * 1024**3:
                 raise RuntimeError(f"Insufficient shard space for {needed / 1024**3:.1f} GiB plus 2 GiB reserve")
         model = Stage2Transfer(args.checkpoint, args.stage2_source, ctx.device, distances).eval()
         for field in ("head", "nms_distance", "foveas"):
@@ -242,7 +256,7 @@ def run_eval(args, ctx):
         start = time.perf_counter()
         features = extract(model, loader, tuple(args.budgets), ctx.device, tracker, profile)
         # Keep large validation banks off HBM. On a single host each rank writes once.
-        paths = [args.output / f"rank-{rank}.pt" for rank in range(ctx.world_size)]
+        paths = [shards / f"rank-{rank}.pt" for rank in range(ctx.world_size)]
         if ctx.enabled:
             torch.save(features, paths[ctx.rank])
             features = None
@@ -265,6 +279,8 @@ def run_eval(args, ctx):
             if ctx.enabled:
                 for p in paths:
                     p.unlink()
+                if shards != args.output:
+                    shards.rmdir()
             if is_wandb_active(run):
                 run.log({f"transfer/{key}": value for key, value in timing.items()})
                 run.log({f"eval/{key}/{metric}": value for key, row in results.items()
