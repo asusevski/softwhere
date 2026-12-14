@@ -66,24 +66,27 @@ def _check_packing(images, prefix, ids, mask):
 
 
 class _LookThere(nn.Module):
-    def __init__(self, checkpoint):
+    def __init__(self, checkpoint=None):
         super().__init__()
-        self.temperature = checkpoint["temperature"]
-        self.logit_offset = checkpoint["logit_offset"]
+        self.temperature = 1.0 if checkpoint is None else checkpoint["temperature"]
+        self.logit_offset = 3.0 if checkpoint is None else checkpoint["logit_offset"]
         self.selector = s = nn.Module()
         s.model = _backbone(154, 3)
         s.head = nn.ModuleDict({"w1": nn.Linear(768, 3072), "w2": nn.Linear(3072, 16)})
-        s.betas = nn.ParameterList([nn.Parameter(torch.zeros(())) for _ in range(2)])
-        _restore(s, checkpoint["selector"])
-        self.refresh_betas()
+        s.betas = nn.ParameterList([nn.Parameter(torch.tensor(0.25)) for _ in range(2)])
 
         self.extractor = e = nn.Module()
         e.model = _backbone(518, 12)
-        e.mix_lambda = nn.Parameter(torch.zeros(()))
+        e.mix_lambda = nn.Parameter(torch.tensor(0.99))
         e.fusion_proj = nn.Linear(768, 768, bias=False)
-        e.ls = LayerScale(768)
+        e.ls = LayerScale(768, init_values=1e-4)
         e.head = nn.Linear(768, 1000)
-        _restore(e, checkpoint["extractor"])
+        if checkpoint is None:
+            nn.init.eye_(e.fusion_proj.weight)
+        else:
+            _restore(s, checkpoint["selector"])
+            _restore(e, checkpoint["extractor"])
+        self.refresh_betas()
 
     @torch.no_grad()
     def refresh_betas(self):
@@ -95,10 +98,18 @@ class _LookThere(nn.Module):
         """Return FP32 prefix [B,5,768] and offset logits [B,1369]."""
         return self.select_with_grad(images)
 
-    def select_with_grad(self, images):
+    def _selector_tokens(self, images):
         _check_images(images)
         low = F.interpolate(images, size=154, mode="bilinear", align_corners=False)
-        tokens = self.selector.model.forward_features(low)
+        return self.selector.model.forward_features(low)
+
+    @torch.no_grad()
+    def selector_prefix(self, images):
+        """Frozen prefix only. Dense training needs no sampling logits."""
+        return self._selector_tokens(images)[:, :5].float()
+
+    def select_with_grad(self, images):
+        tokens = self._selector_tokens(images)
         head = self.selector.head
         cells = head.w2(F.gelu(head.w1(tokens[:, 5:])))
         # Each of the 11x11 cells emits a row-major 4x4 tile.
@@ -112,16 +123,25 @@ class _LookThere(nn.Module):
         """Apply the trained classifier to a valid-first, zero-padded sparse batch."""
         return self.extractor.head(self.extract_cls(images, prefix, ids, mask)).float()
 
+    def _mixed_prefix(self, prefix):
+        e = self.extractor
+        native = torch.cat((e.model.cls_token, e.model.reg_token), dim=1).expand(len(prefix), -1, -1)
+        return e.mix_lambda * native + (1 - e.mix_lambda) * e.ls(e.fusion_proj(prefix))
+
+    def dense_cls(self, images, prefix):
+        """All 1,369 sites with ordinary unmasked timm attention."""
+        net = self.extractor.model
+        patches = net.patch_embed(images) + net.pos_embed
+        x = torch.cat((self._mixed_prefix(prefix), patches), dim=1)
+        return net.norm(net.blocks(x))[:, 0]
+
     def extract_cls(self, images, prefix, ids, mask):
         """Return the final normalized CLS feature, retaining extractor gradients."""
         _check_packing(images, prefix, ids, mask)
-        e = self.extractor
-        net = e.model
+        net = self.extractor.model
         patches = net.patch_embed(images) + net.pos_embed
         kept = patches[torch.arange(len(images), device=images.device)[:, None], ids]
-        native = torch.cat((net.cls_token, net.reg_token), dim=1).expand(len(images), -1, -1)
-        mixed = e.mix_lambda * native + (1 - e.mix_lambda) * e.ls(e.fusion_proj(prefix))
-        x = torch.cat((mixed, kept * mask.unsqueeze(-1).float()), dim=1)
+        x = torch.cat((self._mixed_prefix(prefix), kept * mask.unsqueeze(-1).float()), dim=1)
         # All five prefix keys stay visible. Padded queries never become valid keys.
         valid = torch.cat((mask.new_ones((len(images), 5)), mask), dim=1)
         bias = x.new_zeros((len(images), 1, 1, x.size(1))).masked_fill(~valid[:, None, None], -torch.inf)
