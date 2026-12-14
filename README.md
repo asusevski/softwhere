@@ -1244,6 +1244,46 @@ removes the files it created and the empty shard directory after successful
 scoring. If the run fails, inspect the remaining files before retrying with
 fresh paths. Leave the flag out to store shards with the reports.
 
+### Final training grid after the same first two epochs
+
+Reuse the original progressive epoch-two `resume.pt` for each seed. Use
+matching final metrics from both arms of the original three-epoch run.
+`--final-grid` changes the last training grid only. Both branches evaluate
+at 37×37. Keep separate output directories to preserve the parent state.
+
+```bash
+set -e
+s42=personal/stage2-seed42
+s43=personal/stage2-seed43
+out=personal/final-grid
+mkdir "$out"
+export SOFTWHERE_BACKEND=tpu WANDB_GROUP=final-grid SOFTWHERE_XPROF=1
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+for seed in 42 43; do
+  src="s$seed"
+  for arm in fixed progressive; do
+    target="$out/reference/${arm:0:1}$seed"
+    mkdir -p "$target"
+    cp "${!src}/$arm/metrics.json" "$target/"
+  done
+done
+for key in g18r42 g37r42 g37r43 g18r43; do
+  src="s${key: -2}"
+  ./tpu/run_tpu_dist.sh lookwhere/stage2_train.py --arm progressive \
+    --resume "${!src}/progressive/resume.pt" --final-grid "${key:1:2}" \
+    --seed "${key: -2}" --output "$out/$key" --epochs 3 \
+    --lr 3e-5 --batch-size 16 --workers 4
+done
+uv run --no-sync python lookwhere/stage2_branch_stats.py "$out" > "$out/comparison.json"
+uv run --no-sync python lookwhere/stage2_branch_plot.py "$out"
+```
+
+Compare 37 minus 18 within each seed for Imagenette top-1 and pooled ADE20K
+small-component recall, with whole-image resampling. Inspect the crowded
+subset and the per-image replay differences against the original progressive
+run. For branch speed use the third epoch's training seconds and draw count.
+The first two rows of history came from the parent checkpoint.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:
