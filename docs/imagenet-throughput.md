@@ -58,3 +58,24 @@ The exclusion covers 16,000 committed updates plus a conservative 116-update mar
 The full benchmark starts with a disposable recovery replay and empty-rank tail checks. For targeted diagnostics, use `make benchmark-imagenet-smoke`, `make benchmark-imagenet-sync`, `make benchmark-imagenet-batch`, `make benchmark-imagenet-prefetch` or `make benchmark-imagenet-compile`. The ladder and individual feature switches live in `tpu/study41.py`. Each trial records its exact JSON configuration, four-rank sample totals, elapsed time and telemetry in a fresh private directory. A missing peak blocks promotion. A separately instrumented probe describes the observed update and may miss a transient earlier peak. A skipped independent stream cannot establish a prefetch improvement.
 
 Only the complete benchmark writes `winner.json`. Keep this file fixed for profiles and the native W&B grid. The sweep owns the physical lock and reuses its recorded deadline. Interrupted or incomplete evidence cannot justify a recipe change. The launchers never submit full training or provision capacity.
+
+## Observing a pilot and checking publication
+
+Start `make tpu-tmux` once to keep the four-chip dashboard running. With that window active, launch the observer on the TPU in another terminal before a benchmark. Use a different output file for profiling and the optimizer sweep. Stop the observer with Ctrl+C when the corresponding command exits.
+
+```bash
+mkdir -p -m 700 "$STUDY41_ROOT"
+python3 -B tpu/observe41.py "$STUDY41_ROOT/matrix.monitor.ndjson" --pane softwhere:0.0
+```
+
+The observer saves three percentages per chip and a timestamp. The report uses samples inside the rank-zero timer, trims one terminal refresh at each boundary and keeps missing samples out of the denominator. TensorCore activity and duty cycle describe utilization. A safe memory decision requires allocator high-water marks on all four devices.
+
+Use the following from the pilot checkout to check uploaded results. The optional output must be a new private file. The command contacts W&B and downloads evidence into temporary private storage. It does not start training.
+
+```bash
+uv run --env-file .env --no-sync python -m tools.verify_imagenet41 \
+  --root "$STUDY41_ROOT" --project "$WANDB_ENTITY/$WANDB_PROJECT" \
+  --output "$STUDY41_ROOT/readback.json"
+```
+
+Only publish verified aggregate metrics, plots, and links. Keep run directories and counters with host identifiers private. Include aborted trials and any incomplete traces in the results. A complete API readback alone cannot establish scientific eligibility. The optimizer decision needs six screens and both independent confirmations.
