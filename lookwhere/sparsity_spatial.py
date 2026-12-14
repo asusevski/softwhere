@@ -7,6 +7,7 @@ from contextlib import nullcontext
 import torch
 
 from device_utils import all_reduce_sum, amp_autocast
+import distance_protocol as distance
 from distillation_protocol import GROUPS as DISTILLATION_GROUPS
 from sparsity_scores import COVERAGE_SOURCES, QUOTA_SOURCES, SPARSITY_SOURCES, TASK_GRADIENT_SOURCES
 import stage2_recall as recall
@@ -25,7 +26,11 @@ def _study_heads(policies):
         heads = {f"{label}_d2": label for label in labels}
         if len(policies) == len(_CONTROLS) + len(heads) and set(policies) == {*_CONTROLS, *heads}:
             return heads
-    raise ValueError("Expected the seven, eleven or twelve distance-2 study policies")
+    for labels in distance.SOURCE_GROUPS:
+        heads = {f"{label}_d{d}": label for label in labels for d in distance.DISTANCES}
+        if set(policies) == {*_CONTROLS, "lookwhere_d3", *heads} and len(policies) == len(heads) + 4:
+            return heads
+    raise ValueError("Expected the seven, eleven or twelve distance-2 study policies or the full distance matrix")
 
 
 def _quota_rows(scores, teacher, picks):
@@ -85,6 +90,7 @@ def _batch_rows(ids, maps, components, batch_size, k, *, audit=None, indices=Non
     from stage2_spacing import fallback_counts
 
     heads = _study_heads(ids)
+    crossed = "lookwhere_d3" in ids
     if set(maps) != set(heads.values()):
         raise ValueError("Expected all seven, eleven or twelve spatial policies and their learned heads")
     for picks in ids.values():
@@ -106,9 +112,11 @@ def _batch_rows(ids, maps, components, batch_size, k, *, audit=None, indices=Non
         for row, regions in zip(picks.tolist(), components, strict=True):
             chosen = set(row)
             hits.append(sum(not region.isdisjoint(chosen) for region in regions))
-        violations = fallback_counts(picks, 2)
-        # Each pick removes at most 9 cells. Even 128 picks cannot exhaust 37².
-        if (name == "lookwhere_nms" or name in heads) and violations.any():
+        # At D3 greedy suppression may exhaust all eligible sites. Count
+        # fallback picks and still check their ordered IDs against replay.
+        spacing = int(name[-1]) if crossed and name not in _CONTROLS else 2
+        violations = fallback_counts(picks, spacing)
+        if spacing == 2 and (name == "lookwhere_nms" or name in heads) and violations.any():
             raise ValueError(f"Unexpected distance-2 spacing violation in {name}")
         values = torch.stack((torch.tensor(hits), totals, teacher.gather(1, picks).sum(1),
                               grid.gather(1, picks).sum(1), violations), dim=1).float()
@@ -119,13 +127,13 @@ def _batch_rows(ids, maps, components, batch_size, k, *, audit=None, indices=Non
                     or not torch.isfinite(scores).all()):
                 raise ValueError("Expected finite FP32 learned maps for each spatial policy")
             values = torch.cat((values, recall._map_diagnostics(scores[:n], k)), dim=1)
-            if tuple(heads.values()) in DISTILLATION_GROUPS:
+            if crossed or tuple(heads.values()) in DISTILLATION_GROUPS:
                 # Replay on the untimed mask pass. Each consecutive group of
                 # 18 picks must match its map's greedy selection exactly.
                 from patch_selection import select_per_map_nms_batched
                 if (scores.size(1) != 4 or k != 72
-                        or not torch.equal(picks, select_per_map_nms_batched(scores[:n], k, _GRID, 2))):
-                    raise ValueError(f"Incorrect distillation map allocation for {name}")
+                        or not torch.equal(picks, select_per_map_nms_batched(scores[:n], k, _GRID, spacing))):
+                    raise ValueError(f"Incorrect ordered map allocation for {name}")
             if len(heads) == len(QUOTA_SOURCES):
                 values = torch.cat((values, _quota_rows(scores[:n], teacher, picks)), dim=1)
                 if audit is not None:
@@ -178,8 +186,9 @@ def evaluate_spatial(model, ctx, root, batch_size, workers, k, *, audit_dir=None
     Pool component hits over eligible images (at least three regions) and the
     crowded subset (at least six). Empty denominators have zero recall.
     Overlap is intersection size divided by k, relative to distance-2 LookWhere
-    and grid. A violation is a pick within Chebyshev distance < 2 of any earlier
-    pick. These statistics and pre-NMS map diagnostics use every real image.
+    and grid. A violation is a pick closer to an earlier pick than the requested
+    Chebyshev distance (D2 for the three original controls). These statistics
+    and pre-NMS map diagnostics use every real image.
     """
     if (model.training or type(k) is not int or k not in (16, 72, 128)
             or type(batch_size) is not int or batch_size < 1 or type(workers) is not int or workers < 0):

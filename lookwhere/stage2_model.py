@@ -101,7 +101,7 @@ class Stage2Model(nn.Module):
 
     def __init__(self, checkpoint: Path, head: Path | None, device: torch.device, num_classes: int,
                  k: int = 72, *, foveas: int = 4, fresh_head: bool = False, seed: int = 42,
-                 native_nms: bool = False, compile_nms: bool = False):
+                 native_nms: bool = False, compile_nms: bool = False, nms_distance: int = 2):
         super().__init__()
         if type(k) is not int or not 1 <= k <= _GRID**2:
             raise ValueError("k must be a positive patch count within the grid")
@@ -113,6 +113,11 @@ class Stage2Model(nn.Module):
             raise ValueError("Warm start requires a four-map head")
         if compile_nms and not native_nms:
             raise ValueError("compile_nms requires native_nms")
+        if type(nms_distance) is not int or nms_distance not in (1, 2, 3):
+            raise ValueError("nms_distance must be 1, 2 or 3")
+        if nms_distance != 2 and (fresh_head or foveas != 4 or k != 72 or native_nms):
+            raise ValueError("Distance ablation requires warm S4, k=72 and host NMS")
+        self.nms_distance = nms_distance
         self.k = k
         self.foveas = foveas
         self.fresh_head = fresh_head
@@ -163,6 +168,9 @@ class Stage2Model(nn.Module):
     def forward(self, images, resolution, *, coverage=False, coverage_assignment=None,
                 feature_teacher=None, distill_patches=False, profile=None):
         """Return logits and spatial KL, plus the active auxiliary loss during training."""
+        if self.nms_distance != 2 and (resolution != _GRID or self.stop_task_gradient or coverage
+                                       or feature_teacher is not None or self.native_nms):
+            raise ValueError("Distance ablation requires fixed grid 37, host NMS and standard CE + KL")
         if distill_patches and feature_teacher is None:
             raise ValueError("Patch distillation requires a frozen teacher")
         if feature_teacher is not None and (
@@ -208,7 +216,9 @@ class Stage2Model(nn.Module):
                         peak_kl = quota_kl(maps, assigned.to(images.device))
                 if not torch.isfinite(cpu_maps).all():
                     raise ValueError("Nonfinite Stage 2 selection scores")
-                ids = select_per_map_nms_batched(cpu_maps, self.k, _GRID, min_dist=2).to(images.device)
+                ids = select_per_map_nms_batched(
+                    cpu_maps, self.k, _GRID, min_dist=self.nms_distance,
+                ).to(images.device)
             gate = _keep_gate(scores, ids)
             if self.training and self.stop_task_gradient:
                 # Cut only the CE path into the head. Keep the identical forward

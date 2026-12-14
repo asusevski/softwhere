@@ -58,6 +58,8 @@ def parse_args(argv=None):
     init.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
     init.add_argument("--fresh-head", action="store_true", help="Seed a new v10 conv head, including at S=4")
     parser.add_argument("--foveas", type=int, choices=(2, 4, 8), default=4)
+    parser.add_argument("--nms-distance", type=int, choices=(1, 2, 3), default=2,
+                        help="Student Chebyshev spacing during training and validation (LookWhere stays at 2)")
     parser.add_argument("--native-nms", action="store_true",
                         help="Select patches on the score device during training and evaluation")
     parser.add_argument("--compile", action="store_true", help="Compile only the --native-nms selector")
@@ -88,6 +90,10 @@ def parse_args(argv=None):
     parser.add_argument("--final-grid", type=int, choices=(18, 37),
                         help="Branch from progressive epoch two. Validation always uses grid 37.")
     args = parser.parse_args(argv)
+    if args.nms_distance != 2 and (not _fixed_pilot(args) or args.stop_task_gradient
+                                   or args.coverage_weight or args.lambda_cls or args.lambda_pat):
+        parser.error("--nms-distance 1 or 3 requires three fixed warm S4 epochs, FP32 transport, "
+                     "host NMS, active task gradients, unit map KL and no auxiliary loss")
     if not _valid_feature_weights(args.lambda_cls, args.lambda_pat):
         parser.error("Use finite nonnegative --lambda-cls and --lambda-pat with at most one positive weight")
     if (args.lambda_cls or args.lambda_pat) and (
@@ -160,6 +166,9 @@ def validate(model, loader, ctx):
 
 def _resume_config(config):
     """Treat a pre-transport checkpoint as FP32 only when both new fields are absent."""
+    distance = config.get("nms_distance", 2)
+    if type(distance) is not int or distance not in (1, 2, 3):
+        raise ValueError("Invalid Stage 2 nms_distance")
     if "lambda_cls" in config or "lambda_pat" in config:
         cls, pat = config.get("lambda_cls"), config.get("lambda_pat")
         if not _valid_feature_weights(cls, pat) or not (cls or pat):
@@ -603,15 +612,18 @@ def train_stage2(args, ctx):
                                     pin_memory=ctx.device.type == "cuda", transport=mode)
     config = dict(**info, arm=args.arm, seed=args.seed, epochs=args.epochs, batch_size=args.batch_size,
                   world_size=ctx.world_size, k=72, lr=args.lr, weight_decay=0.01, map_weight=args.map_weight,
-                  workers=args.workers, device=ctx.device.type, grid=37, nms_distance=2, foveas=args.foveas,
+                  workers=args.workers, device=ctx.device.type, grid=37, nms_distance=args.nms_distance,
+                  foveas=args.foveas,
                   steps_per_epoch=len(train), draws_per_epoch=len(train) * args.batch_size * ctx.world_size,
                   checkpoint_sha256=fingerprint(args.checkpoint))
     name = f"stage2-{args.arm}-seed{args.seed}-lambda{args.map_weight:g}"
     # Preserve legacy config and inputs unless explicitly selecting a new training mode.
-    if (args.transport is not None or args.resume_output is not None
+    if (args.transport is not None or args.resume_output is not None or args.nms_distance != 2
             or args.coverage_weight or args.stop_task_gradient or args.lambda_cls or args.lambda_pat):
         config.update(transport=mode, batch_bytes=training_batch_bytes(mode, args.batch_size))
         name += f"-{mode}"
+    if args.nms_distance != 2:
+        name += f"-d{args.nms_distance}"
     if args.lambda_cls or args.lambda_pat:
         config.update(lambda_cls=args.lambda_cls, lambda_pat=args.lambda_pat)
         name += f"-cls{args.lambda_cls:g}-pat{args.lambda_pat:g}"
@@ -647,7 +659,8 @@ def train_stage2(args, ctx):
         if args.fresh_head:
             seed_all(args.seed, ctx.device)  # Match training RNG across widths and ranks.
         else:
-            model = Stage2Model(args.checkpoint, args.head, ctx.device, len(info["classes"]), k=config["k"])
+            model = Stage2Model(args.checkpoint, args.head, ctx.device, len(info["classes"]), k=config["k"],
+                                nms_distance=config["nms_distance"])
         if args.native_nms:
             model.native_nms = True
             model.compile_nms = args.compile

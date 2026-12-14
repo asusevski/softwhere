@@ -68,6 +68,8 @@ def parse_args(argv=None):
                        help="Pair baseline and coverage-trained FP32 heads at 72 patches on full splits")
     study.add_argument("--task-gradient-study", action="store_true",
                        help="Compare fixed and detached task gradients at 72 patches on full splits")
+    study.add_argument("--distance-study", action="store_true",
+                       help="Cross three training distances with all three evaluation distances at K72")
     study.add_argument("--distillation-study", action="store_true",
                        help="Compare nine same-seed feature-loss fits and three controls at 72 patches")
     study.add_argument("--quota-study", action="store_true",
@@ -101,13 +103,20 @@ def parse_args(argv=None):
         parser.error("--merge-replay requires --quota-study")
     if args.score_merge and not args.merge_replay:
         parser.error("--score-merge requires --merge-replay")
-    if args.distillation_study:
-        from distillation_protocol import GROUPS
-        if (tuple(args.stage2_source or ()) not in GROUPS or args.seed != 42 or args.limit is not None
-                or args.budgets != [72] or args.distances != [2]
+    if args.distillation_study or args.distance_study:
+        if args.distance_study:
+            from distance_protocol import DISTANCES, SOURCE_GROUPS
+            groups, distances = SOURCE_GROUPS, list(DISTANCES)
+            requirement = "--distance-study requires ordered T1,T2,T3 sources from one seed, full K72 D1,D2,D3"
+        else:
+            from distillation_protocol import GROUPS
+            groups, distances = GROUPS, [2]
+            requirement = "--distillation-study requires nine ordered same-seed sources, full K72 D2"
+        if (tuple(args.stage2_source or ()) not in groups or args.seed != 42 or args.limit is not None
+                or args.budgets != [72] or args.distances != distances
                 or not (args.compile and args.native_knn and args.deterministic_knn)
                 or args.query_chunk_size not in (None, 1024) or args.bank_chunk_size not in (None, 8192)):
-            parser.error("--distillation-study requires nine ordered same-seed sources, full K72 D2, "
+            parser.error(f"{requirement}, "
                          "seed 42 sampling, --native-nms --compile --native-knn --deterministic-knn "
                          "and 1024 x 8192 kNN chunks")
         args.query_chunk_size, args.bank_chunk_size = 1024, 8192
@@ -286,7 +295,8 @@ def run_eval(args, ctx):
     quota = getattr(args, "quota_study", False)
     task_gradient = getattr(args, "task_gradient_study", False)
     distillation = getattr(args, "distillation_study", False)
-    study = distillation or task_gradient or coverage or quota or getattr(args, "sparsity_study", False)
+    distance_study = getattr(args, "distance_study", False)
+    study = distance_study or distillation or task_gradient or coverage or quota or getattr(args, "sparsity_study", False)
     native_nms = getattr(args, "native_nms", False)
     compile_nms = getattr(args, "compile", False)
     if compare and ctx.world_size not in (1, 2, 4):
@@ -375,7 +385,12 @@ def run_eval(args, ctx):
                                  spacing_control=args.spacing_control, **extra).eval()
     job = "native-knn" if compare else "frozen-transfer"
     if study:
-        if distillation:
+        if distance_study:
+            from distance_protocol import validate_distance_sources
+            validate_distance_sources(config["stage2"])
+            config["distance_study"] = True
+            name += f"-distance-{next(iter(config['stage2'].values()))['seed']}"
+        elif distillation:
             from distillation_protocol import validate_distillation_sources
             validate_distillation_sources(config["stage2"])
             config["distillation_study"] = True
@@ -508,7 +523,7 @@ def _run_cli():
         if context.backend == "tpu_dist" and (
                 getattr(args, "sparsity_study", False) or getattr(args, "coverage_study", False)
                 or getattr(args, "quota_study", False) or getattr(args, "task_gradient_study", False)
-                or getattr(args, "distillation_study", False)):
+                or getattr(args, "distillation_study", False) or getattr(args, "distance_study", False)):
             # The model and the rank-zero trace live in run_eval. Drain cycles
             # and compiled graphs after that frame is gone, while all chips
             # and the runtime are still available. Keep the exit hook's barrier.

@@ -94,6 +94,8 @@ def _selections(model, images, k, *, diagnostics=False):
         selected = model.selector(images, fp32_resize=True)
         maps = model.maps(selected["patch_tokens"], _GRID)
         mlp = selected["selector_map"]
+    # Follow the trained student policy. The reference stays fixed at D2.
+    distance = getattr(model, "nms_distance", 2)
     width = getattr(model, "foveas", 4)
     if (maps.dtype != torch.float32 or mlp.dtype != torch.float32
             or maps.shape != (len(images), width, _GRID**2) or mlp.shape != (len(images), _GRID**2)):
@@ -101,7 +103,7 @@ def _selections(model, images, k, *, diagnostics=False):
     if getattr(model, "native_nms", False):
         valid = torch.isfinite(maps).all((1, 2)) & torch.isfinite(mlp).all(1)
         select = native_selector(model)
-        student = select(maps, k, _GRID, min_dist=2)
+        student = select(maps, k, _GRID, min_dist=distance)
         control = select(mlp[:, None], k, _GRID, min_dist=2)
         # Merge validity with the IDs already needed by the host component scorer.
         rows = torch.cat((student, control, valid[:, None].long()), dim=1).cpu()
@@ -115,8 +117,8 @@ def _selections(model, images, k, *, diagnostics=False):
     if not torch.isfinite(scores).all():
         raise ValueError("Nonfinite ADE selection scores")
     student = scores[:, :width]
-    picks = [select_per_map_nms_batched(policy, k, _GRID, min_dist=2).tolist()
-             for policy in (student, scores[:, width:])]
+    picks = [select_per_map_nms_batched(student, k, _GRID, min_dist=distance).tolist(),
+             select_per_map_nms_batched(scores[:, width:], k, _GRID, min_dist=2).tolist()]
     if diagnostics:
         picks.append(_map_diagnostics(student, k))
     return picks
