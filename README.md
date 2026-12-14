@@ -1500,6 +1500,42 @@ intervals separately by seed before drawing conclusions.
 
 ## Current Experiment Workflow
 
+### Small two-GPU CUDA experiment
+
+`run_cuda_micro.py` runs two independent single-GPU training arms from the same
+distilled head: map loss only, and map loss plus extractor CLS-feature matching.
+The selector backbone and extractor remain frozen. Defaults are 128 sampled
+training images, 100 initial distillation steps, 200 steps per arm, batch size 4,
+and coverage evaluation on 100 ADE20K validation images at k=16/72/128/136.
+This is a small loss ablation related to Section 6, Experiment 3. It measures
+object coverage only. The numbered Make targets refer to the earlier diagnostics.
+
+```bash
+make prepare-cuda
+make cuda-micro CUDA_MICRO_ARGS=--dry-run
+make cuda-micro  # two available BF16-capable GPUs, default IDs 0 and 1
+make cuda-micro CUDA_MICRO_ARGS="--gpus 2 3 --seed 43"
+```
+
+The runner defaults to the Imagenette training split installed by
+`make prepare-cuda`. Override it with a quoted `--train-glob` or run
+`.venv/bin/python run_cuda_micro.py --help` for all options.
+
+Use `--gpus`, `--seed`, `--batch-size`, `--steps`, `--distill-steps`,
+`--n-images`, `--eval-images`, and `--out` to customize the run. The output
+directory must be new. Outputs default to gitignored `personal/cuda_micro/`
+and include three heads, logs, an input/configuration manifest, and `coverage.csv`.
+W&B logging is forced offline; nothing is automatically uploaded.
+
+`run_midtown_micro.sh` is an optional, host-specific systemd wrapper. On
+`midtown`, it temporarily stops the user service `qwen38-server.service` if
+active, launches the experiment with a 30-minute limit, and restarts that
+service on exit, including failure. An initially stopped service stays stopped.
+Invoke it with `bash run_midtown_micro.sh` and the same arguments as the Python
+runner. Help and dry-run do not stop the service. After a real run, confirm the
+inference endpoint is ready; restarting the service can precede model readiness
+by several minutes.
+
 Use the Makefile from the top-level `softwhere` directory:
 
 ```bash
