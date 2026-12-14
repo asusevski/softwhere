@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from device_utils import amp_autocast
-from patch_selection import select_per_map_nms_batched, select_per_map_nms_native
+from patch_selection import native_selector, select_per_map_nms_batched
 from stage2_model import _GRID, _keep_gate
 
 
@@ -39,7 +39,7 @@ def paired_forward(model, images, *, classify, scope=None):
             if native:
                 # Check every channel before taking maxima, including hidden nonfinite scores.
                 valid = torch.stack([torch.isfinite(group).all() for group in groups]).all()
-                select = select_per_map_nms_native
+                select = native_selector(model)
             else:
                 host = torch.cat(groups, dim=1).cpu()
                 valid = torch.isfinite(host).all()

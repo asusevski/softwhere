@@ -1333,6 +1333,35 @@ PY
 - `--compare-knn` assigns each complete policy bank to a chip. It warms both implementations, times two passes each in reverse order and records changed labels, score hashes, per-image counts and paired intervals. Scoring includes validation, device copies and final host metrics. Extraction and the separate rank-zero XProf search pass are outside those timings. Replace it with `--native-knn` to use device search alone, or omit both for CPU scoring.
 - Native kNN uses FP32 features, cosine similarity tiles of at most 512 × 16,384, and uniform votes. Class ties favor the lowest ID. Tied neighbors at the cutoff and numerical differences can change predictions. ADE20K scores are for sampled patches. Keep the CPU reference for parity checks.
 
+### Compare compiled patch selection on four chips
+
+Use the same `PROGRESSIVE` and `REFERENCE` paths as above. Place the datasets and
+checkpoints on persistent storage. The launchers write metrics, commands and
+exit codes to `personal/$WANDB_GROUP` and keep bulky W&B and XProf scratch under
+`$HOME/softwhere/personal` by default. Override the scratch root with
+`SOFTWHERE_SCRATCH`. Choose a new group name on every launch.
+
+```bash
+uv sync --frozen --extra tpu
+WANDB_GROUP="nms-$(git rev-parse --short HEAD)" \
+  ./tpu/run_nms_study.sh "$PROGRESSIVE" "$REFERENCE"
+```
+
+The six full FP32 replays run in host, eager TPU, compiled TPU, compiled TPU,
+eager TPU, host order. The three final epochs each start from the same saved
+epoch-two optimizer and RNG states. `--native-nms --compile` specializes only
+the detached selection graph. An unsupported compilation fails the run.
+Compare ordered site hashes, class predictions, ADE rows and all final weight
+tensors before interpreting timings. Check optimized HLO and XProf alongside
+the wrapper counters to establish whether device work actually fused.
+
+`--profile-after-training` keeps profiling outside the measured training
+epochs. Each epoch records the slowest rank's elapsed time and a separate
+rate after three warm-up batches. After saving final weights, all ranks
+replay eight disposable updates for the diagnostic trace (three warm-up,
+five captured on rank zero) and reload the saved weights. The replay does
+not enter the epoch history, evaluation or checkpoint.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:

@@ -81,3 +81,40 @@ def test_joint_training_restores_all_weights_and_moments(tmp_path, monkeypatch):
     cfg["arm"] = "fixed"
     with pytest.raises(ValueError, match="identical training"):
         fit("bad", path)
+
+
+def test_separate_profile_cannot_change_checkpoint_or_training_metrics(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOFTWHERE_XPROF", "0")
+    monkeypatch.setattr(stage2, "evaluate_recall", lambda *a, **kw: {
+        "hits": [1], "nms_hits": [1], "totals": [2],
+    })
+    traces = []
+    monkeypatch.setattr(stage2.XProfCapture, "log_to_wandb", lambda self, run, perf_tracker, **kw:
+                        traces.append((self.total_steps, len(perf_tracker.step_indices))))
+    images = torch.arange(96).view(32, 3).float() / 100
+    labels = torch.arange(32) % 2
+    dataset = TensorDataset(images, labels)
+    train = DataLoader(dataset, batch_size=4, sampler=DistributedSampler(dataset, 1, 0))
+    val = DataLoader(TensorDataset(images, labels, torch.arange(32)), batch_size=4)
+    config = dict(weight_decay=0.01, k=72, draws_per_epoch=32, arm="fixed")
+
+    def run(name, *options):
+        torch.manual_seed(42)
+        model = Pilot()
+        args = stage2.parse_args(["--output", str(tmp_path / name), "--arm", "fixed", *options])
+        args.output.mkdir()
+        stage2.fit(args, CTX, model, train, val, config, None, name)
+        saved = load_state_dict_cpu(args.output / "weights.pt")
+        for part in stage2.PARTS:
+            torch.testing.assert_close(saved[part], getattr(model, part).state_dict(), rtol=0, atol=0)
+        return saved, json.loads((args.output / "metrics.json").read_text())
+
+    original, old = run("original")
+    measured, new = run("separate", "--profile-after-training")
+    assert traces == [(24, 24), (8, 24)]
+    torch.testing.assert_close(measured, original, rtol=0, atol=0)
+    assert new["profile_after_training"] and new["val_hits"] == old["val_hits"]
+    for before, row in zip(old["history"], new["history"], strict=True):
+        assert all(before[k] == row[k] for k in ("ce", "kl", "grad_norm"))
+        assert 0 < row["first_batch_seconds"] < row["train_seconds"]
+        assert row["warm_draws_per_second"] == pytest.approx(20 / row["warm_seconds"])

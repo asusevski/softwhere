@@ -50,6 +50,7 @@ def parse_args(argv=None):
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--score-threads", type=int, help="CPU threads per rank during kNN scoring")
     parser.add_argument("--native-nms", action="store_true", help="Select Stage 2 patches on the model device")
+    parser.add_argument("--compile", action="store_true", help="Compile only the --native-nms selector")
     scoring = parser.add_mutually_exclusive_group()
     scoring.add_argument("--native-knn", action="store_true", help="Run neighbor search on the model device")
     scoring.add_argument("--compare-knn", action="store_true",
@@ -73,6 +74,8 @@ def parse_args(argv=None):
         args.stage2_source = sources
     elif args.distances is not None:
         parser.error("--distances requires --stage2-source")
+    if args.compile and not args.native_nms:
+        parser.error("--compile requires --native-nms")
     if args.native_nms and not args.stage2_source:
         parser.error("--native-nms requires --stage2-source")
     if args.compare_knn and (len(args.stage2_source or {}) != 1 or args.distances != [2]
@@ -207,6 +210,7 @@ def _shard_directory(output, scratch, ctx):
 def run_eval(args, ctx):
     compare = getattr(args, "compare_knn", False)
     native_nms = getattr(args, "native_nms", False)
+    compile_nms = getattr(args, "compile", False)
     if compare and ctx.world_size not in (1, 2, 4):
         raise ValueError("Use one, two or four ranks for the four-bank kNN comparison")
     if ctx.is_main:
@@ -240,6 +244,9 @@ def run_eval(args, ctx):
     config["score_threads"] = getattr(args, "score_threads", None) or torch.get_num_threads()
     if native_nms:
         config["native_nms"] = True
+    if compile_nms:
+        config["compile"] = True
+        name += "-compiled-nms"
     if getattr(args, "native_knn", False):
         config.update(native_knn=True, device=ctx.device.type)
     if compare:
@@ -259,7 +266,7 @@ def run_eval(args, ctx):
             if shutil.disk_usage(shards).free < needed + 2 * 1024**3:
                 raise RuntimeError(f"Insufficient shard space for {needed / 1024**3:.1f} GiB plus 2 GiB reserve")
         model = Stage2Transfer(args.checkpoint, args.stage2_source, ctx.device, distances,
-                               native_nms=native_nms).eval()
+                               native_nms=native_nms, compile_nms=compile_nms).eval()
         for field in ("head", "nms_distance", "foveas"):
             del config[field]
         config.update(methods=keys, stage2=model.provenance, distances=list(distances),
@@ -304,6 +311,8 @@ def run_eval(args, ctx):
             count_path.write_text(json.dumps(counts, sort_keys=True, allow_nan=False) + "\n")
             report = {"config": config, "results": results, **timing, "per_image_sha256": fingerprint(count_path),
                       "wandb_url": run.url if is_wandb_active(run) else None}
+            if compile_nms:
+                report["nms_counters"] = model.compiled_nms.counters()
             if compare:
                 report["summary"] = knn_benchmark.summary(results)
             output = args.output / "metrics.json"

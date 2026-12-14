@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 from device_utils import load_state_dict_cpu
 from modeling import LookWhereDownstream, TokenLearnerSelectorHead
-from patch_selection import select_per_map_nms_batched, select_per_map_nms_native
+from patch_selection import CompiledNMS, native_selector, select_per_map_nms_batched
 from softwhere_experiment_utils import DEFAULT_HIGH_RES, PATCH_SIZE
 
 
@@ -51,7 +51,7 @@ class Stage2Model(nn.Module):
 
     def __init__(self, checkpoint: Path, head: Path | None, device: torch.device, num_classes: int,
                  k: int = 72, *, foveas: int = 4, fresh_head: bool = False, seed: int = 42,
-                 native_nms: bool = False):
+                 native_nms: bool = False, compile_nms: bool = False):
         super().__init__()
         if type(k) is not int or not 1 <= k <= _GRID**2:
             raise ValueError("k must be a positive patch count within the grid")
@@ -61,10 +61,14 @@ class Stage2Model(nn.Module):
             raise ValueError("foveas must be 2, 4 or 8")
         if not fresh_head and (head is None or foveas != 4):
             raise ValueError("Warm start requires a four-map head")
+        if compile_nms and not native_nms:
+            raise ValueError("compile_nms requires native_nms")
         self.k = k
         self.foveas = foveas
         self.fresh_head = fresh_head
         self.native_nms = native_nms
+        self.compile_nms = compile_nms
+        self.compiled_nms = CompiledNMS()
         model = LookWhereDownstream(str(checkpoint), DEFAULT_HIGH_RES, num_classes, k, True, device)
         self.selector = model.selector.requires_grad_(False).eval()
         self.extractor = model.extractor
@@ -119,7 +123,8 @@ class Stage2Model(nn.Module):
             # Only the discrete selection detaches. Keep the gate on device.
             if self.native_nms:
                 valid = torch.isfinite(maps).all() & torch.isfinite(teacher["selector_map"]).all()
-                ids = select_per_map_nms_native(maps.detach(), self.k, _GRID, min_dist=2)
+                select = native_selector(self)
+                ids = select(maps.detach(), self.k, _GRID, min_dist=2)
                 # The trainer always checks KL, including with zero KL weight.
                 map_kl = map_kl.masked_fill(~valid, torch.nan)
             else:

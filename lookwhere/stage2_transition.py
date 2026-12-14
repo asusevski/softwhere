@@ -31,7 +31,7 @@ from wandb_xprof import (
 HERE = Path(__file__).resolve().parent
 
 
-def replay_parser(description):
+def replay_parser(description, *, nms=False):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--source", required=True, type=Path, help="Completed three-epoch arm directory")
     parser.add_argument("--output", required=True, type=Path, help="Fresh output directory")
@@ -41,15 +41,32 @@ def replay_parser(description):
     parser.add_argument("--head", type=Path, default=HERE / "softwhere_head_v10_sr_div0_mini_e2e_cls.pt")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--workers", type=int, default=4)
+    if nms:
+        parser.add_argument("--native-nms", action="store_true", help="Select ordered patches directly on device")
+        parser.add_argument("--compile", action="store_true", help="Compile only the --native-nms selector")
     return parser
 
 
 def parse_args(argv=None, *, parser=None):
-    parser = parser or replay_parser(__doc__)
+    parser = parser or replay_parser(__doc__, nms=True)
     args = parser.parse_args(argv)
+    if getattr(args, "compile", False) and not args.native_nms:
+        parser.error("--compile requires --native-nms")
     if args.batch_size < 1 or args.workers < 0:
         parser.error("Need positive batch size and nonnegative workers")
     return args
+
+
+def configure_nms(args, model, config):
+    """Apply replay-only options after validating the original checkpoint and reference."""
+    model.native_nms = args.native_nms
+    model.compile_nms = args.compile
+    if args.native_nms:
+        config["native_nms"] = True
+    if args.compile:
+        config["compile"] = True
+        return "-native-compiled"
+    return "-native" if args.native_nms else ""
 
 
 def load_weights(path, source, expected):
@@ -221,7 +238,8 @@ def prepare_replay(args, ctx):
 def evaluate(args, ctx):
     source, config, model, val, masks = prepare_replay(args, ctx)
     seed, arm = config["seed"], config["arm"]
-    name = f"transition-{arm}-seed{seed}"
+    suffix = configure_nms(args, model, config)
+    name = f"transition-{arm}-seed{seed}{suffix}"
     with init_wandb_run(name=name, job_type="transition", device=ctx.device, config=config,
                         tags=["imagenette", "ade20k", arm], enabled=ctx.is_main) as run:
         tracker = StepPerfTracker(device=ctx.device, warmup_steps=3, sync_every=25)
@@ -241,6 +259,8 @@ def evaluate(args, ctx):
                       ade_images_per_second=len(masks.dataset) / t2)
         result = dict(config=config, history=source["history"][:2], timing=timing, summary=summary,
                       imagenette=imagenette, ade=ade, wandb_url=run.url if is_wandb_active(run) else None)
+        if args.compile:
+            result["nms_counters"] = model.compiled_nms.counters()
         save_replay(args.output, result, run, profile, tracker, name)
 
 

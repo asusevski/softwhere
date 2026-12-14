@@ -2,6 +2,11 @@
 
 import torch
 
+if __package__:
+    from .device_utils import maybe_compile
+else:
+    from device_utils import maybe_compile
+
 
 def _selection_shape(maps, k, grid, min_dist):
     if maps.ndim != 3 or maps.shape[1] == 0:
@@ -123,3 +128,54 @@ def select_per_map_nms_native(
             near_x = (axis - col).abs() < min_dist
             available = available & ~(near_y.unsqueeze(2) & near_x.unsqueeze(1)).flatten(1)
     return torch.cat(picks, dim=1).long()
+
+
+class CompiledNMS:
+    """Rank-local static graphs for the discrete native selection only.
+
+    Owned by one model outside its module tree. No parameters, example maps
+    or device tensors are stored in the checkpoint. Compilation errors propagate.
+    """
+
+    def __init__(self):
+        self._kernels = {}
+        self._calls = {}
+
+    @torch.no_grad()
+    def __call__(self, maps: torch.Tensor, k: int, grid: int, min_dist: int = 2) -> torch.Tensor:
+        batch, num_maps, _ = _selection_shape(maps, k, grid, min_dist)
+        if not k or not batch:
+            return maps.new_empty((batch, k), dtype=torch.long)
+        key = (maps.device, maps.dtype, batch, num_maps, grid, k, min_dist)
+        kernel = self._kernels.get(key)
+        if kernel is None:
+            # Only the tensor changes between calls. Dynamo can specialize the
+            # quota, number of greedy steps and geometric exhaustion bound.
+            def select(scores):
+                return select_per_map_nms_native(scores, k, grid, min_dist)
+
+            kernel = maybe_compile(select, maps.device, enable=True, fullgraph=True, dynamic=False)
+
+        # Training, replay and transfer can enter with different grad/AMP states.
+        with torch.autocast(maps.device.type, enabled=False):
+            ids = kernel(maps.detach().contiguous())
+        # torch.compile is lazy. Count/cache only successful nonempty calls.
+        self._kernels[key] = kernel
+        self._calls[key] = self._calls.get(key, 0) + 1
+        return ids
+
+    def counters(self):
+        """JSON snapshot of wrapper reuse on this rank, independent of backend recompilations."""
+        calls = sum(self._calls.values())
+        signatures = [
+            dict(device=str(device), dtype=str(dtype), batch=batch, num_maps=width,
+                 grid=grid, k=k, min_dist=distance, calls=count)
+            for (device, dtype, batch, width, grid, k, distance), count in self._calls.items()
+        ]
+        return dict(calls=calls, specializations=len(signatures),
+                    cache_hits=calls - len(signatures), signatures=signatures)
+
+
+def native_selector(model):
+    """Use the same per-model cache for training, validation, replay and transfer."""
+    return model.compiled_nms if getattr(model, "compile_nms", False) else select_per_map_nms_native

@@ -10,12 +10,13 @@ checkpoints, optional ``torch.compile``, and ``torchrun`` distributed execution
 from __future__ import annotations
 
 import contextlib
+import inspect
 import os
 import random
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 import numpy as np
 import torch
@@ -303,15 +304,29 @@ def cleanup_distributed() -> None:
         dist.destroy_process_group()
 
 
+_Callable = TypeVar("_Callable", bound=Callable)
+
+
 def maybe_compile(
-    module: nn.Module,
+    module: _Callable,
     device: torch.device | str,
     enable: bool = False,
-) -> nn.Module:
-    """Optionally wrap ``module`` with ``torch.compile`` (TPU uses ``backend='tpu'``)."""
+    *,
+    fullgraph: bool = False,
+    dynamic: bool | None = None,
+) -> _Callable:
+    """Optionally compile a module or function, selecting the TorchTPU backend on TPU."""
     if not enable:
         return module
-    dev = torch.device(device)
-    if dev.type == "tpu":
-        return torch.compile(module, backend="tpu")
-    return torch.compile(module)
+    options = {}
+    if torch.device(device).type == "tpu":
+        options["backend"] = "tpu"
+    if fullgraph:
+        options["fullgraph"] = True
+    if dynamic is not None:
+        options["dynamic"] = dynamic
+    # Static closures for different patch budgets share a Python code object.
+    # Give each its own recompile limit on versions that support isolation.
+    if fullgraph and dynamic is False and "isolate_recompiles" in inspect.signature(torch.compile).parameters:
+        options["isolate_recompiles"] = True
+    return torch.compile(module, **options)
