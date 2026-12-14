@@ -22,6 +22,7 @@ softwhere/
   experiment_env.sh               # shared runner, uv sync, and logging helper
   run_exp*.sh                     # one wrapper per experiment
   requirements.txt                # legacy pinned CUDA environment reference
+  gpu/                            # CUDA micro experiment and optional Midtown launcher
   tpu/                            # GCP TPU v6e (europe-west4-a) provisioning, tpu-top, and tpu_dist scripts
   lookwhere/                      # LookWhere fork + SoftWhere experiment code (TorchTPU + CUDA + CPU)
   Open-TokenLearner/              # TokenLearner fork (TorchTPU + CUDA + CPU)
@@ -1502,7 +1503,7 @@ intervals separately by seed before drawing conclusions.
 
 ### Small two-GPU CUDA experiment
 
-`run_cuda_micro.py` runs two independent single-GPU training arms from the same
+`gpu/run_cuda_micro.py` runs two independent single-GPU training arms from the same
 distilled head: map loss only, and map loss plus extractor CLS-feature matching.
 The selector backbone and extractor remain frozen. Defaults are 128 sampled
 training images, 100 initial distillation steps, 200 steps per arm, batch size 4,
@@ -1519,7 +1520,7 @@ make cuda-micro CUDA_MICRO_ARGS="--gpus 2 3 --seed 43"
 
 The runner defaults to the Imagenette training split installed by
 `make prepare-cuda`. Override it with a quoted `--train-glob` or run
-`.venv/bin/python run_cuda_micro.py --help` for all options.
+`.venv/bin/python gpu/run_cuda_micro.py --help` for all options.
 
 Use `--gpus`, `--seed`, `--batch-size`, `--steps`, `--distill-steps`,
 `--n-images`, `--eval-images`, and `--out` to customize the run. The output
@@ -1527,11 +1528,11 @@ directory must be new. Outputs default to gitignored `personal/cuda_micro/`
 and include three heads, logs, an input/configuration manifest, and `coverage.csv`.
 W&B logging is forced offline; nothing is automatically uploaded.
 
-`run_midtown_micro.sh` is an optional, host-specific systemd wrapper. On
+`gpu/run_midtown_micro.sh` is an optional, host-specific systemd wrapper. On
 `midtown`, it temporarily stops the user service `qwen38-server.service` if
 active, launches the experiment with a 30-minute limit, and restarts that
 service on exit, including failure. An initially stopped service stays stopped.
-Invoke it with `bash run_midtown_micro.sh` and the same arguments as the Python
+Invoke it with `bash gpu/run_midtown_micro.sh` and the same arguments as the Python
 runner. Help and dry-run do not stop the service. After a real run, confirm the
 inference endpoint is ready; restarting the service can precede model readiness
 by several minutes.

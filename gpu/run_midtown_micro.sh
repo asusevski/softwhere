@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Launch a bounded job and restore midtown's inference service even on failure.
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ "$(hostname -s)" == midtown ]] || { echo 'This launcher is only for midtown.' >&2; exit 1; }
 [[ -x "$ROOT/.venv/bin/python" ]] || { echo 'Prepare the CUDA environment first.' >&2; exit 1; }
 for arg in "$@"; do
   if [[ "$arg" == --dry-run || "$arg" == --help || "$arg" == -h ]]; then
-    exec "$ROOT/.venv/bin/python" "$ROOT/run_cuda_micro.py" "$@"
+    exec "$ROOT/.venv/bin/python" "$ROOT/gpu/run_cuda_micro.py" "$@"
   fi
 done
 SERVICE=qwen38-server.service
@@ -21,4 +21,4 @@ else
 fi
 echo "Logs: journalctl --user -u $UNIT"
 systemd-run --user --wait --collect --unit="$UNIT" "${PROPERTIES[@]}" \
-  --working-directory="$ROOT" "$ROOT/.venv/bin/python" "$ROOT/run_cuda_micro.py" "$@"
+  --working-directory="$ROOT" "$ROOT/.venv/bin/python" "$ROOT/gpu/run_cuda_micro.py" "$@"

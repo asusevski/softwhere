@@ -15,6 +15,7 @@ def test_cuda_micro_make_dry_run(tmp_path):
     commands = [line for line in result.stdout.splitlines() if line.startswith("[")]
     assert len(commands) == 4
     for line, gpu in zip(commands, (2, 2, 3, 2)):
+        assert str(root / "lookwhere/lookwhere_dinov2.pt") in line
         assert f"CUDA_VISIBLE_DEVICES={gpu} " in line
     for line in commands[:3]:
         assert "--seed 43 " in line

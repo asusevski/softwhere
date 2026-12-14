@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 
 def main():
-    root = Path(__file__).resolve().parent
+    root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train-glob", default=str(root / "Open-TokenLearner/data/imagenette2-320/train/*/*.JPEG"),
                         help="quoted training glob (default: Imagenette from make prepare-cuda)")

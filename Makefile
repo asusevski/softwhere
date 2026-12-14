@@ -108,7 +108,7 @@ coverage: exp1 exp2 exp3 exp4 exp5
 e2e: exp6 exp7
 
 cuda-micro:
-	"$(PY)" run_cuda_micro.py $(CUDA_MICRO_ARGS)
+	"$(PY)" gpu/run_cuda_micro.py $(CUDA_MICRO_ARGS)
 
 benchmark:
 	uv run --no-sync lookwhere/benchmark.py $(BENCH_ARGS)
