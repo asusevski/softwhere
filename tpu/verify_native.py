@@ -38,6 +38,26 @@ def check_search(task, x, labels, split, device, *, deterministic=False):
             torch.testing.assert_close(observed["labels"], reference["labels"], rtol=0, atol=0)
 
 
+def check_coverage(ctx):
+    """Compare the production loss and gradient to a small dense CPU reference."""
+    from stage2_model import coverage_kl
+
+    rng = torch.Generator().manual_seed(42 + ctx.rank)
+    data = torch.rand(16, 4, 37 ** 2, generator=rng)
+    ids = select_per_map_nms_batched(torch.rand(16, 1, 37 ** 2, generator=rng), 72, 37, 2)
+    host = data.double().requires_grad_()
+    mixture = (host / 0.25).softmax(-1).mean(1)
+    target = torch.zeros_like(mixture).scatter_(1, ids, 1 / 72)
+    expected = torch.nn.functional.kl_div(mixture.log(), target, reduction="batchmean")
+    expected.backward()
+    maps = data.to(ctx.device).requires_grad_()
+    actual = coverage_kl(maps, ids.to(ctx.device))
+    actual.backward()
+    torch.testing.assert_close(actual.detach().cpu(), expected.detach().float(), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(maps.grad.cpu(), host.grad.float(), rtol=1e-4, atol=1e-7)
+    print(f"Coverage value and gradients verified rank={ctx.rank}", flush=True)
+
+
 def check_kernels(ctx, *, compile_nms=False, deterministic=False, sparsity_study=False):
     rng = torch.Generator().manual_seed(42 + ctx.rank)
     select = CompiledNMS() if compile_nms else select_per_map_nms_native
@@ -110,6 +130,8 @@ if __name__ == "__main__":
     parser.add_argument("--native-nms", action="store_true", help="Explicitly select the default native NMS")
     parser.add_argument("--compile", action="store_true", help="Also verify compiled --native-nms")
     parser.add_argument("--deterministic-knn", action="store_true", help="Verify both tiled search shapes")
+    parser.add_argument("--coverage-study", action="store_true",
+                        help="Verify the 72-patch teacher coverage loss and selector gradient")
     parser.add_argument("--sparsity-study", action="store_true",
                         help="Check teacher d1/d2 and four-map student d2 NMS at k=16, 72 and 128")
     args = parser.parse_args()
@@ -117,6 +139,8 @@ if __name__ == "__main__":
         parser.error("--compile requires --native-nms")
     context = init_distributed()
     try:
+        if args.coverage_study:
+            check_coverage(context)
         check_kernels(context, compile_nms=args.compile, deterministic=args.deterministic_knn,
                       sparsity_study=args.sparsity_study)
     finally:

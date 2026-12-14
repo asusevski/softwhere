@@ -81,6 +81,12 @@ def _source(folder, checkpoint_hash):
         if type(config.get("batch_bytes")) is not int or config["batch_bytes"] != expected:
             raise ValueError("Invalid Stage 2 training transport batch_bytes")
         info.update(transport=mode, batch_bytes=expected)
+    if "coverage_weight" in config or "coverage_temperature" in config:
+        for field in ("coverage_weight", "coverage_temperature"):
+            value = config.get(field)
+            if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"Invalid Stage 2 {field}")
+            info[field] = value
     path = folder / "weights.pt"
     info["weights_sha256"] = _sha256(path)
     if report.get("checkpoint_sha256") != info["weights_sha256"]:

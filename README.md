@@ -1392,6 +1392,49 @@ Accuracy and sampled mIoU intervals use 20,000 paired resamples of whole
 images. For each draw, mIoU pools intersections and unions before averaging
 over classes with a nonempty union. Intervals condition on the fixed banks.
 
+### Compare coverage-aware selectors at 72 patches
+
+This opt-in study tests whether spending more of the selector's probability
+mass on separated teacher peaks improves crowded-region recall. Both arms
+start from the same v10 head and frozen LookWhere selector on Imagenette.
+They train the head, extractor and classifier for three epochs at 37 × 37
+with four maps, distance 2, global batch 64 and FP32 inputs.
+
+The control uses classification loss plus the original spatial KL. With
+`--coverage-weight 0.1`, the target is uniform over the teacher's 72
+distance-2 NMS picks. The student distribution averages four per-map
+spatial softmaxes at temperature 0.25. Add 0.1 times the KL from target to
+student. The peak loss uses no ADE masks and adds no inference inputs.
+Omitting the flag preserves the original loss and checkpoint format.
+
+From the repository root on a four-chip TPU with datasets and the two
+pretrained weights available, use a fresh group and an authenticated W&B
+environment. The launcher writes one folder per trial and refuses to reuse it.
+
+```bash
+uv sync --frozen --extra tpu
+export SOFTWHERE_BACKEND=tpu WANDB_MODE=online
+export WANDB_GROUP="coverage-$(git rev-parse --short=7 HEAD)"
+./tpu/run_tpu_dist.sh tpu/verify_native.py --coverage-study --native-nms --compile --deterministic-knn
+./tpu/run_coverage_study.sh
+uv run --no-sync python -m lookwhere.coverage_study_stats "personal/$WANDB_GROUP"
+```
+
+The order is control then coverage for seed 42, reversed for seed 43.
+Host NMS stays fixed for all four fits. Frozen transfer uses compiled TPU
+NMS and deterministic kNN across all four heads, original LookWhere,
+distance-2 LookWhere and grid. Each pass covers the full split. ADE accuracy
+and mIoU use sampled positions. Coverage uses a separate full-mask pass.
+XProf replays follow the timed work. Joint extraction rates include all
+seven policies. An untimed CPU scoring pass checks sensitivity to rounding.
+
+Inspect `comparison.json` for paired whole-image 95% intervals. The primary
+comparison is coverage minus control within each seed on masks with at
+least six eligible components. Compare against matched LookWhere separately
+to see how much of the gap remains. Use `--stdout` to rerun the analysis
+without replacing the report. Pass `--pr24 DIR --pr25 DIR` to also check
+the matching historical controls when those study directories are available.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:

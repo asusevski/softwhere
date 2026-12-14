@@ -1,6 +1,7 @@
 """Stage 2 pilot: joint v10 selection and extraction with a frozen LookWhere teacher."""
 
 import hashlib
+import math
 from pathlib import Path
 
 import torch
@@ -14,6 +15,18 @@ from softwhere_experiment_utils import DEFAULT_HIGH_RES, PATCH_SIZE
 
 
 _GRID = DEFAULT_HIGH_RES // PATCH_SIZE
+COVERAGE_TEMPERATURE = 0.25
+
+
+def coverage_kl(maps, teacher_ids):
+    """Batch mean KL from uniform teacher peaks to the equal mixture of spatial maps."""
+    # Normalize each map over the entire lattice before gathering the K targets.
+    # Only the target sites contribute to KL, but all sites receive gradients.
+    with torch.autocast(maps.device.type, enabled=False):
+        log_p = F.log_softmax(maps.float() / COVERAGE_TEMPERATURE, dim=-1)
+        peaks = log_p.gather(2, teacher_ids[:, None].expand(-1, maps.size(1), -1))
+        log_mix = torch.logsumexp(peaks, dim=1) - math.log(maps.size(1))
+        return -log_mix.mean() - math.log(teacher_ids.size(1))
 
 
 def _head_digest(head):
@@ -109,8 +122,11 @@ class Stage2Model(nn.Module):
                 logits = pool @ logits @ pool.T
             return (F.softplus(logits) + 1e-6).flatten(2)
 
-    def forward(self, images, resolution):
-        """Return class logits and the batch-mean spatial KL(teacher || student)."""
+    def forward(self, images, resolution, *, coverage=False):
+        """Return logits and spatial KL, optionally adding the training-only peak KL."""
+        if coverage and (not self.training or self.native_nms or self.fresh_head
+                         or self.foveas != 4 or self.k != 72 or resolution != _GRID):
+            raise ValueError("Coverage requires warm four-map training at grid 37, k=72 with host NMS")
         with torch.autocast(images.device.type, enabled=False):
             with torch.no_grad():
                 teacher = self.selector(images.float(), fp32_resize=True)
@@ -128,7 +144,16 @@ class Stage2Model(nn.Module):
                 # The trainer always checks KL, including with zero KL weight.
                 map_kl = map_kl.masked_fill(~valid, torch.nan)
             else:
-                cpu_maps = maps.detach().cpu()
+                if coverage:
+                    # Share the host transfer, but suppress the teacher independently.
+                    host = torch.cat((maps.detach(), teacher["selector_map"][:, None]), dim=1).cpu()
+                    cpu_maps, cpu_teacher = host.split((self.foveas, 1), dim=1)
+                    if not torch.isfinite(cpu_teacher).all():
+                        raise ValueError("Nonfinite coverage teacher scores")
+                    peaks = select_per_map_nms_batched(cpu_teacher, self.k, _GRID, min_dist=2)
+                    peak_kl = coverage_kl(maps, peaks.to(images.device))
+                else:
+                    cpu_maps = maps.detach().cpu()
                 if not torch.isfinite(cpu_maps).all():
                     raise ValueError("Nonfinite Stage 2 selection scores")
                 ids = select_per_map_nms_batched(cpu_maps, self.k, _GRID, min_dist=2).to(images.device)
@@ -140,4 +165,6 @@ class Stage2Model(nn.Module):
         if self.native_nms and not self.training:
             # Validation checks logits instead of the training KL.
             logits = logits.masked_fill(~valid, torch.nan)
+        if coverage:
+            return logits, map_kl, peak_kl
         return logits, map_kl

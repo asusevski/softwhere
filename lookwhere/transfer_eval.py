@@ -61,8 +61,11 @@ def parse_args(argv=None):
                         help="Rank cosine ties by ascending original bank ID on both CPU and device")
     parser.add_argument("--query-chunk-size", type=int)
     parser.add_argument("--bank-chunk-size", type=int)
-    parser.add_argument("--sparsity-study", action="store_true",
-                        help="Time one budget across four frozen heads and three controls on full splits")
+    study = parser.add_mutually_exclusive_group()
+    study.add_argument("--sparsity-study", action="store_true",
+                       help="Time one budget across four frozen heads and three controls on full splits")
+    study.add_argument("--coverage-study", action="store_true",
+                       help="Pair baseline and coverage-trained FP32 heads at 72 patches on full splits")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, help="Smoke test only, images per split")
     args = parser.parse_args(argv)
@@ -84,12 +87,17 @@ def parse_args(argv=None):
         parser.error("--distances requires --stage2-source")
     if args.compile and not args.native_nms:
         parser.error("--compile requires --native-nms")
-    if args.sparsity_study and (
-            set(args.stage2_source or {}) != {"f42", "b42", "b43", "f43"}
-            or args.distances != [2] or len(args.budgets) != 1 or args.limit is not None
-            or not (args.compile and args.native_knn and args.deterministic_knn)):
-        parser.error("--sparsity-study requires f42,b42,b43,f43 at d2, one full budget, "
-                     "--native-nms --compile --native-knn --deterministic-knn")
+    if args.sparsity_study or args.coverage_study:
+        from sparsity_scores import COVERAGE_SOURCES, SPARSITY_SOURCES
+
+        expected = COVERAGE_SOURCES if args.coverage_study else SPARSITY_SOURCES
+        if (set(args.stage2_source or {}) != set(expected) or args.distances != [2]
+                or len(args.budgets) != 1 or args.limit is not None
+                or not (args.compile and args.native_knn and args.deterministic_knn)):
+            parser.error(f"Study requires {','.join(expected)} at d2, one full budget, "
+                         "--native-nms --compile --native-knn --deterministic-knn")
+        if args.coverage_study and args.budgets != [72]:
+            parser.error("--coverage-study requires --budgets 72")
     if any(v is not None and v <= 0 for v in (args.query_chunk_size, args.bank_chunk_size)):
         parser.error("kNN tile sizes must be positive")
     if (args.query_chunk_size or args.bank_chunk_size) and not args.deterministic_knn:
@@ -245,7 +253,8 @@ def _shard_directory(output, scratch, ctx):
 
 def run_eval(args, ctx):
     compare = getattr(args, "compare_knn", False)
-    study = getattr(args, "sparsity_study", False)
+    coverage = getattr(args, "coverage_study", False)
+    study = coverage or getattr(args, "sparsity_study", False)
     native_nms = getattr(args, "native_nms", False)
     compile_nms = getattr(args, "compile", False)
     if compare and ctx.world_size not in (1, 2, 4):
@@ -328,7 +337,10 @@ def run_eval(args, ctx):
                                  spacing_control=args.spacing_control, **extra).eval()
     job = "native-knn" if compare else "frozen-transfer"
     if study:
-        validate_sources(config["stage2"])
+        validate_sources(config["stage2"], coverage=coverage)
+        if coverage:
+            config["coverage_study"] = True
+            name += "-coverage"
         if len(loader) < 8:
             raise ValueError("Sparsity profiling requires eight full batches per rank")
         config.update(sparsity_study=True, bootstrap_draws=20_000, bootstrap_unit="image",
@@ -440,7 +452,8 @@ def _run_cli():
     try:
         args = parse_args()
         run_eval(args, context)
-        if context.backend == "tpu_dist" and getattr(args, "sparsity_study", False):
+        if context.backend == "tpu_dist" and (
+                getattr(args, "sparsity_study", False) or getattr(args, "coverage_study", False)):
             # The model and the rank-zero trace live in run_eval. Drain cycles
             # and compiled graphs after that frame is gone, while all chips
             # and the runtime are still available. Keep the exit hook's barrier.
