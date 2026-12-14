@@ -64,8 +64,14 @@ def capture_rng(ctx):
     states = {"cpu": torch.get_rng_state()}
     backend = ctx.device.type
     module = getattr(torch, backend, None)
-    if backend != "cpu" and hasattr(module, "get_rng_state") and hasattr(module, "set_rng_state"):
-        states[backend] = module.get_rng_state().cpu()
+    if backend != "cpu" and hasattr(module, "set_rng_state"):
+        # TorchTPU restricts direct get_rng_state calls to the framework on
+        # PyTorch >= 2.13. Older releases only have the device module getter.
+        rng = getattr(torch.accelerator, "random", None)
+        if hasattr(rng, "get_rng_state"):
+            states[backend] = rng.get_rng_state().cpu()
+        elif hasattr(module, "get_rng_state"):
+            states[backend] = module.get_rng_state().cpu()
     if not ctx.enabled:
         return [states]
 

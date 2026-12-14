@@ -17,7 +17,7 @@ mean, std = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
 
 class ImageNetDataset(Dataset):
     def __init__(
-        self, dataset, do_augment, augment_type="3aug", img_size=224
+        self, dataset, do_augment, augment_type="3aug", img_size=224, device_normalize=False
     ):
         self.dataset = dataset
 
@@ -53,7 +53,7 @@ class ImageNetDataset(Dataset):
                     RandAugment(2, 15),
                 ]
 
-            final_tfl = [
+            final_tfl = [PILToTensor()] if device_normalize else [
                 ToTensor(),
                 Normalize(mean=torch.tensor(mean), std=torch.tensor(std)),
             ]
@@ -68,5 +68,5 @@ class ImageNetDataset(Dataset):
             original_image, label = sample
         else:  # Hugging Face ImageNet
             original_image, label = sample["image"], sample["label"]
-        image = self.transform(original_image.convert("RGB"))
+        image = self.transform(original_image if original_image.mode == "RGB" else original_image.convert("RGB"))
         return (image, label)

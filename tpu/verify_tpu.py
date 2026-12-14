@@ -32,6 +32,7 @@ from device_utils import (  # noqa: E402
     synchronize,
 )
 from modeling import TokenLearnerSelectorHead  # noqa: E402
+from tokenlearner.checkpoint import capture_rng, restore_rng  # noqa: E402
 from tokenlearner.modules import LayerNorm  # noqa: E402
 
 
@@ -86,6 +87,12 @@ def main() -> None:
                 normalized = norm(tokens)
             normalized.float().square().mean().backward()
             assert torch.isfinite(tokens.grad).all().item(), "mixed precision LayerNorm backward failed"
+
+        # Exercise the actual per-rank generator collectives before training.
+        states = capture_rng(dist_ctx)
+        sample = torch.rand(16, device=device)
+        restore_rng(dist_ctx, states)
+        torch.testing.assert_close(sample.cpu(), torch.rand(16, device=device).cpu(), rtol=0, atol=0)
 
         # 3. Portable CPU checkpoint round-trip (rank 0)
         if dist_ctx.is_main:

@@ -105,7 +105,7 @@ def make_step_tracker(device: torch.device | str, warmup_steps: int = 3, sync_ev
             self.times_ms: list[float] = []
             self.total_images = 0
 
-        def start_step(self) -> None:
+        def start_step(self, *, measure_from: int | None = None) -> None:
             self._step_t0 = time.perf_counter()
 
         def end_step(self, step: int, batch_size: int, force_sync: bool = False) -> dict[str, float]:
@@ -149,6 +149,8 @@ def make_xprof_capture(
         )
 
     class _NoOpXProf:
+        end_step_exclusive = total_steps
+
         def __enter__(self):
             return self
 

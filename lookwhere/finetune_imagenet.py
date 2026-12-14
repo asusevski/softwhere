@@ -25,7 +25,8 @@ from device_utils import (
     seed_all,
 )
 from modeling import LookWhereDownstream
-from utils import adjust_learning_rate, get_learning_rates
+from tokenlearner.inputs import NormalizeBatch
+from utils import adjust_learning_rate
 from wandb_xprof import (
     StepPerfTracker,
     XProfCapture,
@@ -66,6 +67,9 @@ def parse_args():
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--device-normalize", action="store_true",
+                        help="transfer augmented uint8 images and normalize training batches on device")
+    parser.add_argument("--steps-per-epoch", type=int, help="limit training updates per epoch for benchmarks")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default=None,
                         help="optional backend/device override (default: softwhere_config.py)")
@@ -102,7 +106,9 @@ def train(dist_ctx, model, args, log_file):
         dataset=train_split,
         do_augment=True,
         img_size=args.img_size,
+        device_normalize=args.device_normalize,
     )
+    normalize = NormalizeBatch(device) if args.device_normalize else None
     train_sampler = (
         DistributedSampler(train_dataset, num_replicas=dist_ctx.world_size, rank=dist_ctx.rank, shuffle=True, seed=args.seed)
         if dist_ctx.enabled
@@ -140,7 +146,10 @@ def train(dist_ctx, model, args, log_file):
 
     if not len(train_loader):
         raise ValueError("training set is too small for the global batch size")
-    total_steps = int(args.epochs * len(train_loader))
+    steps = args.steps_per_epoch if args.steps_per_epoch is not None else len(train_loader)
+    if not 1 <= steps <= len(train_loader):
+        raise ValueError(f"--steps-per-epoch must be between 1 and {len(train_loader)}")
+    total_steps = args.epochs * steps
     warmup_steps = math.ceil(total_steps * 0.1)
     sched_config = {
         "max_lr": args.lr,
@@ -148,7 +157,8 @@ def train(dist_ctx, model, args, log_file):
         "total_steps": total_steps,
         "warmup_steps": warmup_steps,
     }
-    optimizer = torch.optim.AdamW(model.parameters(), weight_decay=0.01)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, weight_decay=0.01)
     scaler = make_grad_scaler(device)
     ce_loss = CrossEntropyLoss()
     step_counter = 0
@@ -173,7 +183,7 @@ def train(dist_ctx, model, args, log_file):
         tags=["baseline-dinov2" if args.baseline_dinov2 else "lookwhere", f"k:{args.k}"],
         enabled=dist_ctx.is_main,
     ) as run:
-        tracker = StepPerfTracker(device=device, warmup_steps=3, sync_every=max(1, args.log_every))
+        tracker = StepPerfTracker(device=device, warmup_steps=3, sync_every=0)
         xprof_enabled = False if not dist_ctx.is_main else args.xprof
         xprof_logged = False
         best_acc = 0.0
@@ -181,10 +191,8 @@ def train(dist_ctx, model, args, log_file):
         with XProfCapture(
             device=device,
             run_name=run_name,
-            total_steps=max(1, len(train_loader)),
+            total_steps=steps,
             enabled=xprof_enabled,
-            start_step=min(20, max(2, len(train_loader) // 10)),
-            active_steps=10,
         ) as xprof:
             for epoch in range(args.epochs):
                 if train_sampler is not None:
@@ -193,12 +201,17 @@ def train(dist_ctx, model, args, log_file):
                 loss_sum = torch.zeros((), dtype=torch.float32, device=device)
                 train_images = 0
                 current_lr = args.lr
-                iterator = tqdm(train_loader, disable=not dist_ctx.is_main)
-                for batch_images, batch_labels in iterator:
-                    tracker.start_step()
+                batches = iter(train_loader)
+                for step in tqdm(range(steps), disable=not dist_ctx.is_main):
+                    if dist_ctx.enabled and epoch == 0 and step == xprof.end_step_exclusive:
+                        torch.distributed.barrier()
+                    tracker.start_step(measure_from=xprof.end_step_exclusive if epoch == 0 else None)
                     with xprof.step_context(step_counter if epoch == 0 else -1, label="finetune_step"):
+                        batch_images, batch_labels = next(batches)
                         batch_images = batch_images.to(device, non_blocking=pin_memory)
                         batch_labels = batch_labels.to(device, non_blocking=pin_memory)
+                        if normalize is not None:
+                            batch_images = normalize(batch_images)
 
                         with amp_autocast(device):
                             logits = model(batch_images)
@@ -206,13 +219,12 @@ def train(dist_ctx, model, args, log_file):
 
                         scaler.scale(loss).backward()
 
-                        new_lr = adjust_learning_rate(step_counter, sched_config)
+                        current_lr = adjust_learning_rate(step_counter, sched_config)
                         for param_group in optimizer.param_groups:
-                            param_group["lr"] = new_lr
+                            param_group["lr"] = current_lr
 
-                        current_lr = list(get_learning_rates(optimizer=optimizer).values())[0]
                         scaler.unscale_(optimizer)
-                        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                        grad_norm = torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                         scaler.step(optimizer)
                         scaler.update()
                         optimizer.zero_grad(set_to_none=True)
@@ -223,7 +235,7 @@ def train(dist_ctx, model, args, log_file):
                     train_images += batch_size
                     is_log_step = args.log_every > 0 and step_counter % args.log_every == 0
                     step_perf = tracker.end_step(
-                        step_counter, batch_size * dist_ctx.world_size, force_sync=is_log_step
+                        step_counter, batch_size * dist_ctx.world_size, force_sync=is_log_step or step + 1 == steps
                     )
                     if is_log_step:
                         loss_val = all_reduce_sum(batch_loss) / dist_ctx.world_size
@@ -239,6 +251,7 @@ def train(dist_ctx, model, args, log_file):
                         })
                     step_counter += 1
 
+                del batches
                 if epoch == 0 and dist_ctx.is_main and not xprof_logged:
                     xprof.log_to_wandb(run, perf_tracker=tracker, title=f"{run_name} (epoch 0)")
                     xprof_logged = True
@@ -246,7 +259,7 @@ def train(dist_ctx, model, args, log_file):
                 model.eval()
                 # DistributedSampler pads the last ranks with repeated samples.
                 valid_count = len(range(dist_ctx.rank, len(val_dataset), dist_ctx.world_size))
-                correct = 0
+                correct = torch.zeros((), device=device, dtype=torch.int32)
                 total = 0
                 with torch.no_grad():
                     for batch_images, batch_labels in val_loader:
@@ -257,13 +270,13 @@ def train(dist_ctx, model, args, log_file):
                             logits = model(batch_images)
 
                         n = min(batch_labels.size(0), valid_count - total)
-                        correct += int((logits[:n].argmax(dim=-1) == batch_labels[:n]).sum().item())
+                        correct += (logits[:n].argmax(dim=-1) == batch_labels[:n]).sum(dtype=torch.int32)
                         total += n
 
                 # SPMD-safe reduction across all ranks when running distributed.
-                stats = torch.tensor([correct, total], dtype=torch.int32, device=device)
-                all_reduce_sum(stats)
-                accuracy = float(stats[0].item() / max(1.0, stats[1].item()))
+                stats = torch.stack([correct, correct.new_tensor(total)])
+                hits, seen = all_reduce_sum(stats).cpu().tolist()
+                accuracy = hits / max(1, seen)
                 mean_loss = all_reduce_sum(loss_sum).item() / (train_images * dist_ctx.world_size)
 
                 if dist_ctx.is_main:

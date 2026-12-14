@@ -255,6 +255,59 @@ and a small local dataset. Set `wandb.project` to your team project.
 )
 ```
 
+#### Four-chip classifier benchmarks
+
+On a prepared four-chip v6e VM, run the following from the repository root.
+The runner uses the existing LookWhere checkpoint, the Imagenette training
+tree and the first eight validation JPEGs by filename per class. Each
+configuration starts a fresh four-process job. The runner creates symlinks
+under `personal/benchmarks/` and leaves the source dataset untouched.
+
+```bash
+uv run --no-sync python lookwhere/benchmark_classifiers.py --dry-run
+uv run --no-sync python lookwhere/benchmark_classifiers.py
+# Repeat the best four-chip configuration and its matched host control.
+uv run --no-sync python lookwhere/benchmark_classifiers.py --cases 64:8:host 64:8:device
+# Replace the path with one printed by the runner.
+uv run --no-sync python lookwhere/benchmark_report.py personal/benchmarks/phase4-YYYYMMDDTHHMMSSffffffZ
+```
+
+For a smaller sweep, pass `--tasks lookwhere` or `--tasks otl` and
+`--cases 4:0:host 32:4:host 32:4:device`. Each case specifies per-chip batch,
+data workers **per rank**, and where to normalize the training images.
+`device` keeps random cropping and augmentation on the CPU and transfers
+uint8 RGB batches to the accelerator for FP32 normalization. Enable it in
+regular training with LookWhere's `--device-normalize` or Open-TokenLearner's
+`data.device_normalize: true`. Validation preprocessing stays unchanged.
+
+The default is 32 optimizer updates. XProf records updates 4–9 (zero-based)
+on rank zero. Compare `perf/window_imgs_per_sec` in `summary.csv` for updates
+10–31. This rate counts images on all four chips and includes loader waits.
+It excludes startup, trace export, validation and the final checkpoint.
+Throughput runs use `--steps-per-epoch` or `train.steps_per_epoch` to cap the
+schedule. Omit the cap for full training. Larger batches process more images
+in the same number of updates, so these runs cannot establish relative accuracy.
+
+On one four-chip v6e host, **64 images and eight workers per chip** with
+device normalization gave the best sustained throughput in the
+[sweep](https://forge.coreweave.com/wandb/cataluna84/softwhere/runs/j9fa0dph). The [paired repeat](https://forge.coreweave.com/wandb/cataluna84/softwhere/runs/d02dsl6a)
+held batch size and workers fixed. LookWhere went from 2,195 to 2,790
+images/s and Open-TokenLearner from 2,510 to 3,061. These are short
+Imagenette runs. Measure again when changing data, storage or host size.
+
+For full epochs, omit the step cap. Pass `--batch-size 64 --num-workers 8
+--device-normalize` to LookWhere. In Open-TokenLearner's YAML, use
+`train.batch_size: 64`, `data.num_workers: 8` and `data.device_normalize: true`
+inside the corresponding sections. Revisit the learning rate for a global
+batch of 256 before using these settings for convergence experiments.
+
+Check the exit status in `summary.csv`. Some TorchTPU jobs encountered a
+driver error during shutdown even after writing a checkpoint. Rerun failed
+cases with `--tasks` and `--cases`. Pass the original and retry directories
+to the report command in order. It selects successful cases, rejects
+duplicate successes and writes `comparison.csv` in the first directory.
+Report deliberate repeats separately.
+
 #### Resume Open-TokenLearner after interruption
 
 Set `train.checkpoint_steps` in the YAML to a positive number of optimizer
