@@ -625,6 +625,62 @@ Each directory contains `split.json`, `per_image.json`, `metrics.json` and
 overlap. XProf covers joint extraction. Inspect the launcher logs before
 reusing results. For a smoke test, set `--holdout 8 --bank-limit 32`.
 
+## Does matching patch locations to an image help?
+
+At **72 patches**, compare the trained selector's own locations with another
+image's locations and a fixed grid. Use the same ADE split and weights as
+the preceding 72-patch run. Allow 3 GiB of free shared storage.
+
+```bash
+set -e
+export SOFTWHERE_BACKEND=tpu OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+digest=$(sha256sum personal/selector/k72/split.json)
+./tpu/run_tpu_dist.sh lookwhere/selector_ablation.py --patch-swap \
+  --output personal/selector/swap72 --expect-manifest "${digest%% *}" \
+  --batch-size 16 --workers 4 --score-threads 8
+```
+
+In each split, pair image *i* in the first half of the hash order with
+image *i + n/2*. The two images exchange only the 72 patch indices. Each keeps
+its own pixels, selector prefix, labels and sampled positions. Reference
+images never exchange locations with query images. The bank, holdout and
+per-chip batch sizes must all be even. The selector runs in FP32 and the
+extractor uses the configured autocast precision.
+
+Use the same per-chip batch size as the selector ablation. BF16 extraction
+on v6e can change the nearest neighbors when the batch shape changes.
+The extractor processes four groups (own, own, swapped, grid) and discards
+the first. This keeps F2 in its original slot at the same batch shape.
+Compare the OO per-image counts with the original FP32 F2 counts before
+interpreting the swap results.
+
+| Arm | Reference locations | Query locations |
+|---|---|---|
+| OO | Own four-map selection (F2) | Own |
+| OS | Own | Partner's |
+| SO | Partner's | Own |
+| SS | Partner's | Partner's |
+| GG | Fixed grid | Fixed grid |
+
+The grid uses the centers of eight rows and nine columns across the 37 × 37
+patch lattice. All policies keep a minimum Chebyshev distance of two. Each
+arm uses the same 20-neighbor probe. Scoring restores the original image
+order after extraction and discards complete padding pairs.
+
+The primary comparison is **OO − SS** in sampled patch top-1 percentage
+points. Resample whole reciprocal query pairs 20,000 times with seed 42
+and fixed reference banks. A 95% percentile interval above +0.5 pp supports
+useful image-specific selection. Below −0.5 pp it supports a loss. An interval
+strictly inside ±0.5 pp supports equivalence. Otherwise the test is inconclusive.
+Grid, one-sided swaps and the interaction `OO − OS − SO + SS` are descriptive.
+Results depend on the chosen pairing, checkpoint and internal ADE split.
+Image information still enters through the recipient's prefix in every arm.
+
+Inspect `metrics.json`, `per_image.json`, `split.json` and `intervals.png`.
+The local `selections.pt` contains sorted O, S and G patch IDs for every image
+in manifest order (bank then queries). W&B receives the aggregate scores,
+intervals, location overlap and joint extraction profile.
+
 ## Current Experiment Workflow
 
 Use the Makefile from the top-level `softwhere` directory:

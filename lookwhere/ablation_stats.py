@@ -12,13 +12,13 @@ MARGIN_PP = 0.5
 _MAX_INDICES = 262_144  # Bound each batch of draws to ~2 MiB of indices or one large draw.
 
 
-def _image_counts(counts: dict) -> torch.Tensor:
+def _image_counts(counts: dict, arms=ARMS) -> torch.Tensor:
     """One row per image, with its common query count followed by all arm hits."""
-    if not isinstance(counts, dict) or set(counts) != set(ARMS):
-        raise ValueError(f"expected exactly these arms: {', '.join(ARMS)}")
+    if not isinstance(counts, dict) or set(counts) != set(arms):
+        raise ValueError(f"expected exactly these arms: {', '.join(arms)}")
     queries = None
     hits = []
-    for arm in ARMS:
+    for arm in arms:
         row = counts[arm]
         if not isinstance(row, dict):
             raise ValueError(f"{arm} must supply correct and queries lists")
