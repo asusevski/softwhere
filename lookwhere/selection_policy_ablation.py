@@ -9,23 +9,21 @@ Example:
 """
 import argparse
 import glob
+import math
 from pathlib import Path
 
 import numpy as np
 import torch
 import wandb
-from PIL import Image
 
 from device_utils import load_state_dict_cpu, resolve_device
 from modeling import LookWhereDownstream
 from softwhere_experiment_utils import (
     DEFAULT_HIGH_RES,
-    connected_components,
+    add_eval_batch_size,
+    ade_examples,
+    ade_predictions,
     default_ade_root,
-    foveal_maps_at_grid,
-    image_transform,
-    load_batch,
-    mask_to_patch_labels,
     object_recall,
     select_distance_penalty,
     select_per_map_nms,
@@ -43,6 +41,7 @@ from wandb_xprof import (
 
 def parse_args():
     parser = argparse.ArgumentParser()
+    add_eval_batch_size(parser)
     parser.add_argument("--checkpoint", default="lookwhere_dinov2.pt")
     parser.add_argument("--distilled", required=True)
     parser.add_argument("--variant", choices=["v10", "v11"], default="v10")
@@ -120,54 +119,43 @@ def main():
         config=cfg,
         tags=[f"variant:{args.variant}", f"sr:{args.tl_sr_mode}", f"S:{args.num_tokens}"],
     ) as run:
-        transform = image_transform(DEFAULT_HIGH_RES)
         lookwhere = LookWhereDownstream(args.checkpoint, DEFAULT_HIGH_RES, 0, k, True, device, head_type="mlp")
         softwhere = make_student(args, device, k)
         lookwhere.eval()
 
         scores = {policy: [] for policy in args.policies}
-        n_multi = 0
         rng = torch.Generator().manual_seed(0)
         tracker = StepPerfTracker(device=device, warmup_steps=3, sync_every=50)
 
+        examples = ade_examples(img_paths, args)
+        n_multi = len(examples)
         with XProfCapture(
             device=device,
             run_name=run_name,
-            total_steps=max(1, min(len(img_paths), 60)),
+            total_steps=math.ceil(n_multi / args.eval_batch_size),
             enabled=args.xprof,
             start_step=5,
             active_steps=10,
         ) as xprof:
-            with torch.no_grad():
-                for path in img_paths:
-                    mask_path = ade_root / "annotations/validation" / Path(path).with_suffix(".png").name
-                    labels = mask_to_patch_labels(Image.open(mask_path), DEFAULT_HIGH_RES)
-                    comps = connected_components(labels, args.min_obj_patches, args.max_obj_patches)
-                    if len(comps) < args.min_objects:
-                        continue
-                    step_idx = n_multi
-                    n_multi += 1
+            predictions = ade_predictions(
+                examples, args.eval_batch_size, device, lookwhere, {"student": softwhere},
+                tracker, xprof, "policy_ablation_step",
+            )
+            for comps, lw_scores, students in predictions:
+                sw_scores, maps_s = students["student"]
+                random_scores = torch.rand(num_patches, generator=rng)
 
-                    tracker.start_step()
-                    with xprof.step_context(step_idx, label="policy_ablation_step"):
-                        x = load_batch([path], transform, device)
-                        lw_scores = lookwhere.selector(x)["selector_map"][0]
-                        sw_scores = softwhere.selector(x)["selector_map"][0]
-                        maps_s = foveal_maps_at_grid(softwhere.selector.head, grid)[0]
-                    tracker.end_step(step_idx, 1)
-                    random_scores = torch.rand(num_patches, generator=rng)
-
-                    selections = {
-                        "lookwhere_single": topk_set(lw_scores, k),
-                        "softwhere_agg": topk_set(sw_scores, k),
-                        "per_map_topk": select_per_map_topk(maps_s, k),
-                        "per_map_nms": select_per_map_nms(maps_s, k, grid, args.nms_dist),
-                        "distance_penalty": select_distance_penalty(
-                            sw_scores, k, grid, args.distance_penalty, args.distance_radius),
-                        "random": topk_set(random_scores, k),
-                    }
-                    for policy in args.policies:
-                        scores[policy].append(object_recall(comps, selections[policy]))
+                selections = {
+                    "lookwhere_single": topk_set(lw_scores, k),
+                    "softwhere_agg": topk_set(sw_scores, k),
+                    "per_map_topk": select_per_map_topk(maps_s, k),
+                    "per_map_nms": select_per_map_nms(maps_s, k, grid, args.nms_dist),
+                    "distance_penalty": select_distance_penalty(
+                        sw_scores, k, grid, args.distance_penalty, args.distance_radius),
+                    "random": topk_set(random_scores, k),
+                }
+                for policy in args.policies:
+                    scores[policy].append(object_recall(comps, selections[policy]))
 
             xprof.log_to_wandb(run, perf_tracker=tracker, title=run_name)
 

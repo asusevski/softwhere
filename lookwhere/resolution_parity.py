@@ -24,6 +24,7 @@ from device_utils import (
     maybe_compile,
     resolve_device,
     save_checkpoint_cpu,
+    seed_all,
 )
 from modeling import LookWhereDownstream
 from softwhere_experiment_utils import (
@@ -65,10 +66,12 @@ def parse_args():
     parser.add_argument("--diversity", type=float, default=1.0)
     parser.add_argument("--n-images", type=int, default=64)
     parser.add_argument("--eval-images", type=int, default=200)
+    parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--image-glob", default=None)
     parser.add_argument("--distilled", default=None,
                         help="existing head checkpoint for --stage eval")
+    parser.add_argument("--out", help="distilled checkpoint destination")
     parser.add_argument("--tag", default="")
     parser.add_argument("--eval-ade20k", action="store_true")
     parser.add_argument("--ade-root", default=str(default_ade_root()))
@@ -153,7 +156,7 @@ def distill(args, device, grid, k, run, run_name):
 
     with XProfCapture(device=device, run_name=f"{run_name}_distill", total_steps=args.steps, enabled=args.xprof) as xprof:
         for step in range(args.steps):
-            tracker.start_step()
+            tracker.start_step(measure_from=xprof.end_step_exclusive)
             with xprof.step_context(step, label="distill_step"):
                 idx = torch.randint(0, len(images), (args.batch_size,), device=device)
                 with amp_autocast(device, dtype=torch.bfloat16):
@@ -193,7 +196,7 @@ def distill(args, device, grid, k, run, run_name):
 
         xprof.log_to_wandb(run, perf_tracker=tracker, title=f"{run_name} (distill)")
 
-    out = output_name(args)
+    out = args.out or output_name(args)
     save_checkpoint_cpu(cpu_state_dict(head), out)
     print(f"saved {out}")
 
@@ -367,6 +370,8 @@ def evaluate_ade20k(args, device, grid, k, distilled, run, run_name, capture_xpr
 def main():
     args = parse_args()
     device = resolve_device()
+    if args.seed is not None:
+        seed_all(args.seed, device)
     grid = DEFAULT_HIGH_RES // 14
     k = int(0.10 * grid * grid)
     distilled = args.distilled

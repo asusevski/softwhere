@@ -15,6 +15,7 @@ Example:
 """
 import argparse
 import os
+import time
 from pathlib import Path
 
 import torch
@@ -28,6 +29,8 @@ from device_utils import (
     maybe_compile,
     resolve_device,
     save_checkpoint_cpu,
+    seed_all,
+    synchronize,
 )
 from modeling import LookWhereDownstream
 from softwhere_experiment_utils import (
@@ -65,9 +68,12 @@ def parse_args():
     parser.add_argument("--tl-agg", choices=["max", "mean", "logsumexp"], default="max")
     parser.add_argument("--tl-sr-mode", choices=["none", "conv"], default="conv")
     parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--n-images", type=int, default=512)
     parser.add_argument("--image-glob", default=None)
+    parser.add_argument("--input-mode", choices=["auto", "stream", "device"], default="auto",
+                        help="cache deterministic image transforms on device or stream each batch")
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--k-ratio", type=float, default=0.10)
@@ -257,9 +263,47 @@ def train_step(args, teacher, student, images, k):
     return total, losses
 
 
+# Bound automatic HBM use to the small, repeatedly sampled diagnostic dataset.
+AUTO_CACHE_BYTES = 2 * 1024**3
+
+
+def input_mode(requested, device, count, draws):
+    if requested != "auto":
+        return requested
+    size = count * 3 * DEFAULT_HIGH_RES**2 * 4
+    if device.type == "tpu" and size <= AUTO_CACHE_BYTES and draws >= 2 * count:
+        return "device"
+    return "stream"
+
+
+class MiniInputs:
+    """Cache only deterministic input pixels. Sampling stays on the original CPU RNG."""
+
+    def __init__(self, paths, transform, device, mode):
+        self.paths = paths
+        self.transform = transform
+        self.device = device
+        self.cache = None
+        if mode == "device":
+            # Stage small chunks in one host allocation to avoid stacking two full copies.
+            host = torch.empty((len(paths), 3, DEFAULT_HIGH_RES, DEFAULT_HIGH_RES),
+                               dtype=torch.float32, device="cpu")
+            for start in range(0, len(paths), 16):
+                host[start:start + 16].copy_(load_batch(paths[start:start + 16], transform, "cpu"))
+            self.cache = host.to(device)
+            synchronize(device)
+
+    def batch(self, idx):
+        if self.cache is None:
+            return load_batch([self.paths[i] for i in idx.tolist()], self.transform, self.device)
+        return self.cache.index_select(0, idx.to(self.device))
+
+
 def main():
     args = parse_args()
     device = resolve_device()
+    if args.seed is not None:
+        seed_all(args.seed, device)
     grid = DEFAULT_HIGH_RES // 14
     k = int(args.k_ratio * grid * grid)
     out = default_output_path(args)
@@ -268,6 +312,7 @@ def main():
     if not paths:
         raise SystemExit("no training images found")
     transform = image_transform(DEFAULT_HIGH_RES)
+    args.resolved_input_mode = input_mode(args.input_mode, device, len(paths), args.steps * args.batch_size)
 
     with init_wandb(args, device, grid, k, len(paths), out) as run:
         teacher = LookWhereDownstream(args.checkpoint, DEFAULT_HIGH_RES, 0, k, True, device, head_type="mlp")
@@ -288,6 +333,12 @@ def main():
         opt = torch.optim.AdamW(head.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         print(f"training SoftWhere head on {len(paths)} images, steps={args.steps}, k={k}, tl_sr_mode={args.tl_sr_mode}")
 
+        synchronize(device)
+        started = time.perf_counter()
+        inputs = MiniInputs(paths, transform, device, args.resolved_input_mode)
+        setup_seconds = time.perf_counter() - started
+        cache_bytes = inputs.cache.nbytes if inputs.cache is not None else 0
+        print(f"input mode={args.resolved_input_mode} setup={setup_seconds:.3f}s cache={cache_bytes / 2**30:.3f} GiB")
         tracker = StepPerfTracker(device=device, warmup_steps=3, sync_every=max(1, args.log_every))
         run_label = args.wandb_name or Path(out).stem
         final_metrics = {
@@ -297,11 +348,11 @@ def main():
         }
         with XProfCapture(device=device, run_name=run_label, total_steps=args.steps, enabled=args.xprof) as xprof:
             for step in range(args.steps):
-                tracker.start_step()
+                tracker.start_step(measure_from=xprof.end_step_exclusive)
                 with xprof.step_context(step, label="mini_e2e_step"):
                     idx = torch.randint(0, len(paths), (args.batch_size,))
-                    batch_paths = [paths[i] for i in idx.tolist()]
-                    images = load_batch(batch_paths, transform, device)
+                    with xprof.record_scope("mini_input"):
+                        images = inputs.batch(idx)
                     with amp_autocast(device, dtype=torch.bfloat16):
                         loss, parts = train_step(args, teacher, student, images, k)
                     loss.backward()
@@ -332,7 +383,16 @@ def main():
                     )
                     log_training_metrics(run, step, loss, parts, grad_norm, opt, step_perf=step_perf)
 
-            xprof.log_to_wandb(run, perf_tracker=tracker, title=run_label)
+            # Include one-time decoding and transfer, exclude chart rendering and uploads.
+            elapsed = time.perf_counter() - started
+            input_metrics = {
+                "input/setup_s": setup_seconds,
+                "input/cache_gib": cache_bytes / 2**30,
+                "input/setup_and_loop_s": elapsed,
+                "input/setup_and_loop_imgs_per_sec": args.batch_size * args.steps / elapsed,
+            }
+            print(f"input setup + loop: {elapsed:.3f}s")
+            xprof.log_to_wandb(run, perf_tracker=tracker, title=run_label, extra_metrics=input_metrics)
 
         if is_wandb_active(run):
             wandb.log(final_metrics)

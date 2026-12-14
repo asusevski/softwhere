@@ -17,23 +17,21 @@ Example:
 import argparse
 import csv
 import glob
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image
 
 from device_utils import load_state_dict_cpu, resolve_device
 from modeling import LookWhereDownstream
 from softwhere_experiment_utils import (
     DEFAULT_HIGH_RES,
-    connected_components,
+    add_eval_batch_size,
+    ade_examples,
+    ade_predictions,
     default_ade_root,
-    foveal_maps_at_grid,
-    image_transform,
-    load_batch,
-    mask_to_patch_labels,
     object_recall,
     select_per_map_nms,
     select_per_map_topk,
@@ -71,6 +69,7 @@ def parse_head(spec):
 
 def parse_args():
     parser = argparse.ArgumentParser()
+    add_eval_batch_size(parser)
     parser.add_argument("--checkpoint", default="lookwhere_dinov2.pt")
     parser.add_argument("--head", action="append", type=parse_head, required=True,
                         help="repeatable: label,path,num_tokens,variant,tl_sr_mode")
@@ -134,6 +133,7 @@ def main():
         "head_paths": [Path(spec.path).name for spec in args.head],
         "tl_agg": args.tl_agg,
         "n_images": args.n_images,
+        "eval_batch_size": args.eval_batch_size,
         "k_values": k_values,
         "nms_dists": args.nms_dists,
         "out_csv": Path(args.out_csv).name,
@@ -147,12 +147,11 @@ def main():
         config=cfg,
         tags=[f"heads:{len(args.head)}"],
     ) as run:
-        transform = image_transform(DEFAULT_HIGH_RES)
         lookwhere = LookWhereDownstream(args.checkpoint, DEFAULT_HIGH_RES, 0, max(k_values),
                                         True, device, head_type="mlp")
         lookwhere.eval()
         softwhere_models = {
-            spec.label: (spec, make_softwhere(args, spec, device, max(k_values)))
+            spec.label: make_softwhere(args, spec, device, max(k_values))
             for spec in args.head
         }
 
@@ -160,85 +159,72 @@ def main():
         rng = torch.Generator().manual_seed(0)
         print(f"evaluating {len(img_paths)} ADE20K images, k_values={k_values}, nms={args.nms_dists}")
         tracker = StepPerfTracker(device=device, warmup_steps=3, sync_every=50)
-        global_step = 0
 
+        examples = ade_examples(img_paths, args)
+        n_multi = len(examples)
         with XProfCapture(
             device=device,
             run_name=run_name,
-            total_steps=max(1, min(len(img_paths), 60)),
+            total_steps=math.ceil(n_multi / args.eval_batch_size),
             enabled=args.xprof,
             start_step=5,
             active_steps=10,
         ) as xprof:
-            with torch.no_grad():
-                for k_idx, k in enumerate(k_values):
-                    accum = {}
-                    n_multi = 0
-                    for path in img_paths:
-                        mask_path = ade_root / "annotations/validation" / Path(path).with_suffix(".png").name
-                        labels = mask_to_patch_labels(Image.open(mask_path), DEFAULT_HIGH_RES)
-                        comps = connected_components(labels, args.min_obj_patches, args.max_obj_patches)
-                        if len(comps) < args.min_objects:
-                            continue
-                        n_multi += 1
-
-                        tracker.start_step()
-                        with xprof.step_context(global_step if k_idx == 0 else -1, label="nms_sweep_step"):
-                            x = load_batch([path], transform, device)
-                            lw_scores = lookwhere.selector(x)["selector_map"][0]
-                            sw_out = {}
-                            for label, (spec, model) in softwhere_models.items():
-                                sw_scores = model.selector(x)["selector_map"][0]
-                                maps_s = foveal_maps_at_grid(model.selector.head, grid)[0]
-                                sw_out[label] = (sw_scores, maps_s)
-                        tracker.end_step(global_step, 1)
-                        global_step += 1
-
-                        random_scores = torch.rand(num_patches, generator=rng)
-                        lookwhere_rec = object_recall(comps, topk_set(lw_scores, k))
-                        random_rec = object_recall(comps, topk_set(random_scores, k))
-
-                        for label, (sw_scores, maps_s) in sw_out.items():
-                            base = accum.setdefault(label, {
-                                "lookwhere": [],
-                                "random": [],
-                                "agg": [],
-                                "per_map_topk": [],
-                                "nms": {d: [] for d in args.nms_dists},
-                            })
-                            base["lookwhere"].append(lookwhere_rec)
-                            base["random"].append(random_rec)
-                            base["agg"].append(object_recall(comps, topk_set(sw_scores, k)))
-                            base["per_map_topk"].append(object_recall(comps, select_per_map_topk(maps_s, k)))
-                            for dist in args.nms_dists:
-                                selected = select_per_map_nms(maps_s, k, grid, min_dist=dist)
-                                base["nms"][dist].append(object_recall(comps, selected))
-
-                    for label, values in accum.items():
-                        spec = softwhere_models[label][0]
+            baseline = {k: [] for k in k_values}
+            accum = {k: {} for k in k_values}
+            predictions = ade_predictions(
+                examples, args.eval_batch_size, device, lookwhere, softwhere_models,
+                tracker, xprof, "nms_sweep_step",
+            )
+            for comps, lw_scores, students in predictions:
+                for k in k_values:
+                    baseline[k].append(object_recall(comps, topk_set(lw_scores, k)))
+                    for label, (sw_scores, maps_s) in students.items():
+                        values = accum[k].setdefault(label, {
+                            "agg": [], "per_map_topk": [],
+                            "nms": {d: [] for d in args.nms_dists},
+                        })
+                        values["agg"].append(object_recall(comps, topk_set(sw_scores, k)))
+                        values["per_map_topk"].append(object_recall(comps, select_per_map_topk(maps_s, k)))
                         for dist in args.nms_dists:
-                            row = {
-                                "head": label,
-                                "path": spec.path,
-                                "variant": spec.variant,
-                                "num_tokens": spec.num_tokens,
-                                "tl_sr_mode": spec.tl_sr_mode,
-                                "k": k,
-                                "k_ratio": k / num_patches,
-                                "nms_dist": dist,
-                                "n_multi": n_multi,
-                                "lookwhere_single": mean_or_nan(values["lookwhere"]),
-                                "softwhere_agg": mean_or_nan(values["agg"]),
-                                "per_map_topk": mean_or_nan(values["per_map_topk"]),
-                                "per_map_nms": mean_or_nan(values["nms"][dist]),
-                                "random": mean_or_nan(values["random"]),
-                            }
-                            rows.append(row)
-                            print(
-                                f"{label} k={k:3d} nms={dist}: "
-                                f"nms={row['per_map_nms']:.4f} "
-                                f"lw={row['lookwhere_single']:.4f} "
-                                f"rand={row['random']:.4f}")
+                            selected = select_per_map_nms(maps_s, k, grid, min_dist=dist)
+                            values["nms"][dist].append(object_recall(comps, selected))
+
+            # Preserve the original k-major RNG stream, independent of batch size and heads.
+            for k in k_values:
+                lw_mean = mean_or_nan(baseline[k])
+                random_mean = mean_or_nan([
+                    object_recall(comps, topk_set(torch.rand(num_patches, generator=rng), k))
+                    for _, comps in examples
+                ])
+                for spec in args.head:
+                    label = spec.label
+                    if label not in accum[k]:
+                        continue
+                    values = accum[k][label]
+                    for dist in args.nms_dists:
+                        row = {
+                            "head": label,
+                            "path": spec.path,
+                            "variant": spec.variant,
+                            "num_tokens": spec.num_tokens,
+                            "tl_sr_mode": spec.tl_sr_mode,
+                            "k": k,
+                            "k_ratio": k / num_patches,
+                            "nms_dist": dist,
+                            "n_multi": n_multi,
+                            "lookwhere_single": lw_mean,
+                            "softwhere_agg": mean_or_nan(values["agg"]),
+                            "per_map_topk": mean_or_nan(values["per_map_topk"]),
+                            "per_map_nms": mean_or_nan(values["nms"][dist]),
+                            "random": random_mean,
+                        }
+                        rows.append(row)
+                        print(
+                            f"{label} k={k:3d} nms={dist}: "
+                            f"nms={row['per_map_nms']:.4f} "
+                            f"lw={row['lookwhere_single']:.4f} "
+                            f"rand={row['random']:.4f}")
 
             xprof.log_to_wandb(run, perf_tracker=tracker, title=run_name)
 

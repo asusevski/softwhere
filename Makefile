@@ -9,7 +9,7 @@ export PY
 
 .PHONY: help prepare prepare-tpu prepare-cuda prepare-cpu verify-tpu \
         tpu-top tpu-top-window tpu-tmux xprof xprof-remote wandb-login wandb-sync test \
-        all coverage e2e exp1 exp2 exp3 exp4 exp5 exp6 exp7
+        benchmark all coverage e2e exp1 exp2 exp3 exp4 exp5 exp6 exp7
 
 help:
 	@echo "SoftWhere experiment & TPU runners"
@@ -32,6 +32,7 @@ help:
 	@echo "  make wandb-sync       Upload any offline W&B runs in personal/wandb"
 	@echo
 	@echo "Experiments:"
+	@echo "  make benchmark        Phase 2 eager/compiled training and ADE20K comparisons"
 	@echo "  make exp1             Resolution-parity TokenLearner-SR"
 	@echo "  make exp2             Selection-policy ablation"
 	@echo "  make exp3             NMS robustness sweep for div1"
@@ -46,6 +47,7 @@ help:
 	@echo "Examples:"
 	@echo "  make prepare-tpu SKIP_ADE20K=1"
 	@echo "  make prepare-cuda"
+	@echo "  make benchmark        Phase 2 eager/compiled training and ADE20K comparisons"
 	@echo "  make exp1 SOFTWHERE_BACKEND=cuda CUDA_VISIBLE_DEVICES=0"
 	@echo "  make tpu-top-window VM_NAME=softwhere-spot-1t ZONE=europe-west4-a"
 	@echo "  make exp6 STEPS=500"
@@ -103,6 +105,9 @@ all: exp1 exp2 exp3 exp4 exp5 exp6 exp7
 coverage: exp1 exp2 exp3 exp4 exp5
 
 e2e: exp6 exp7
+
+benchmark:
+	uv run --no-sync lookwhere/benchmark.py $(BENCH_ARGS)
 
 exp1:
 	./run_exp1_resolution_parity.sh

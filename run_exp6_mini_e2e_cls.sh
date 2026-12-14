@@ -29,6 +29,8 @@ run_lw mini_end_to_end.py \
   --variant "$VARIANT" \
   --num-tokens "$NUM_TOKENS" \
   --init-head "$INIT_HEAD" \
+  --batch-size "${E2E_BATCH_SIZE:-8}" \
+  --input-mode "${E2E_INPUT_MODE:-auto}" \
   --steps "$STEPS" \
   --lambda-cls "$LAMBDA_CLS" \
   --lambda-pat "$LAMBDA_PAT" \

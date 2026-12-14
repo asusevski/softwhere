@@ -314,7 +314,16 @@ class StepPerfTracker:
     _loop_start: float = field(default_factory=time.perf_counter)
     _step_start: float | None = None
 
-    def start_step(self) -> None:
+    _window_start: float | None = None
+    _window_first_image: int = 0
+    _window_end: float | None = None
+
+    def start_step(self, *, measure_from: int | None = None) -> None:
+        # Start after profiler teardown. Avoid per-step synchronization in the window.
+        if measure_from is not None and len(self.step_indices) == measure_from:
+            synchronize(self.device)
+            self._window_first_image = self.total_images
+            self._window_start = time.perf_counter()
         self._step_start = time.perf_counter()
 
     def end_step(self, step: int, batch_size: int, force_sync: bool = False) -> dict[str, float]:
@@ -329,6 +338,7 @@ class StepPerfTracker:
         self.step_ms.append(ms)
         self.imgs_per_sec.append(ips)
         self.total_images += int(batch_size)
+        self._window_end = now if force_sync else None
         self._step_start = None
         return {"perf/step_ms": ms, "perf/imgs_per_sec": ips}
 
@@ -351,6 +361,12 @@ class StepPerfTracker:
             "perf/steady_imgs_per_sec": float(np.mean(steady_ips)),
             "perf/overall_imgs_per_sec": float(self.total_images / total_wall),
         }
+        if self._window_start is not None and self._window_end is not None:
+            elapsed = max(self._window_end - self._window_start, 1e-9)
+            images = self.total_images - self._window_first_image
+            out["perf/window_images"] = images
+            out["perf/window_wall_s"] = elapsed
+            out["perf/window_imgs_per_sec"] = images / elapsed
         if len(arr) >= 2:
             out["perf/compile_warmup_ms"] = float(arr[0])
         return out
@@ -1202,11 +1218,12 @@ class XProfCapture:
         run: Any,
         perf_tracker: StepPerfTracker | None = None,
         title: str | None = None,
+        extra_metrics: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         """Parse captured profile, render charts, save summary JSON, and log to W&B."""
         self._stop_profiler()
         chart_title = title or self.run_name
-        metrics: dict[str, Any] = {}
+        metrics: dict[str, Any] = dict(extra_metrics or {})
         media: dict[str, Any] = {}
 
         if perf_tracker is not None:
@@ -1386,6 +1403,11 @@ class XProfCapture:
                 art.add_dir(str(self.profile_dir))
                 run.log_artifact(art, aliases=["latest"])
 
+        result_path = os.getenv("SOFTWHERE_BENCHMARK_RESULT")
+        if result_path:
+            payload = {"device": str(self.device), "run_id": getattr(run, "id", None),
+                       **{k: v for k, v in metrics.items() if isinstance(v, (float, int))}}
+            Path(result_path).write_text(json.dumps(payload))
         return metrics
 
 
