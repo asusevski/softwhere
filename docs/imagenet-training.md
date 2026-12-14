@@ -29,3 +29,28 @@ Follow [the integer schedule](imagenet-readiness.md) with 16 training images per
 - Use eight rollouts per valid RL example (204,986,720 total). Set target keep fraction to 0.1, logit offset to 3, initial beta to 0.25, reward standard deviation floor to 0.01 and advantage clip to 5. Anneal temperature from 1 to 0.3 and entropy weight from 0.5 to 0.1 over RL.
 - This is a reconstruction of the proposal schedule. The [upstream release](https://github.com/SreehariRamMohan/lookthere/tree/b42aa768ade481065ded3a2eb6e22e8024aa6174/configs/imagenet) uses different initialization, patch dropout, batch sizes, step counts, entropy settings and grid timing. Do not conflate results from those protocols.
 - Test the dense and all three RL paths before the full fit, including the masked tail and checkpoint reload. Keep disposable XProf warmup and capture steps outside measured training. Record timing and available VM lifetime separately. Stop on data integrity, nonfinite metrics or recovery mismatch. Report incomplete runs by the last verified checkpoint.
+
+## Running on the existing four-chip host
+
+Prepare the locked TPU extra, a local ignored `.env` for Hub and W&B authentication, and a private staging directory. Supply the pinned pretrained file as `$DINO_WEIGHTS`. All commands start in the repository. The dataset requires prior access.
+
+```bash
+umask 077
+uv sync --frozen --extra tpu
+root=/dev/shm/softwhere-in1k-49e2ee26
+mkdir -p "$root"
+export HF_HUB_DISABLE_XET=1 HF_HUB_OFFLINE=0
+uv run --env-file .env --no-sync python tools/stage_imagenet.py --root "$root/source" --workers 8
+export WANDB_MODE=disabled HF_HUB_OFFLINE=1 TORCH_DEVICE_BACKEND_AUTOLOAD=0
+uv run --no-env-file --no-sync python -m tools.pack_imagenet --source "$root/source" --output "$root/packed" --workers 32
+unset TORCH_DEVICE_BACKEND_AUTOLOAD
+export IMAGENET_PACK="$root/packed" DINO_WEIGHTS=personal/imagenet40/model.safetensors
+export WANDB_GROUP="in1k-$(git rev-parse --short=8 HEAD)"
+./tpu/run_imagenet_study.sh smoke &&
+./tpu/run_imagenet_study.sh profile &&
+./tpu/run_imagenet_study.sh train
+```
+
+The launcher enables online W&B for profiles and training. Each diagnostic phase uses a scratch fit. Its eight steps show the cost of executing that grid near initialization. The measured training run initializes separately. Never use profile throughput as a full-run estimate without measuring actual unprofiled steps. Keep a second copy of the sealed source in an owner-only directory on persistent private storage.
+
+To resume after an interruption, restore the same checkout and inputs, then rerun the train command with the same group. Use a new group for a new study. Each successful phase writes a separate receipt. Check `personal/$WANDB_GROUP/train/recovery/latest.json` for committed progress and hashes. Training writes the first checkpoint at update 100, then every 2,000 updates and at epoch and grid boundaries. A log entry past the committed pointer can be replayed during recovery.

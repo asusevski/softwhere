@@ -16,7 +16,7 @@ else:
 
 
 _GROUP = 8
-_ACTIONS = 6**2 + 18**2 + 37**2
+_LEVELS = (6, 18, 37)
 
 
 def _trainable(arm):
@@ -52,17 +52,20 @@ def _pool(size, device):
     return F.adaptive_avg_pool1d(basis, size).T.contiguous().to(device)
 
 
-def _sample(logits, betas, temperature, uniforms):
+def _sample(logits, betas, temperature, uniforms, *, levels=_LEVELS):
     """Eight conditional draws per row, retaining the joint log likelihood."""
     b = len(logits)
-    if (uniforms.shape != (b, _GROUP, _ACTIONS) or uniforms.device.type != "cpu"
+    if not levels or levels != _LEVELS[:len(levels)]:
+        raise ValueError("Expected a nonempty prefix of the 6/18/37 levels")
+    count = sum(g * g for g in levels)
+    if (uniforms.shape != (b, _GROUP, count) or uniforms.device.type != "cpu"
             or uniforms.dtype != torch.float32):
-        raise ValueError("Expected CPU FP32 uniforms [B,8,1729]")
+        raise ValueError(f"Expected CPU FP32 uniforms [B,8,{count}]")
     random = uniforms.to(logits.device)
     grid = logits.float().reshape(b, 37, 37)
     scores, actions = [], []
     start = 0
-    for i, size in enumerate((6, 18, 37)):
+    for i, size in enumerate(levels):
         base = grid
         if size != 37:
             pool = _pool(size, logits.device)
@@ -74,10 +77,10 @@ def _sample(logits, betas, temperature, uniforms):
         z = (adjusted / temperature).expand(-1, _GROUP, -1, -1).flatten(2)
         stop = start + size * size
         choice = random[:, :, start:stop] < z.detach().sigmoid()
-        if size == 37:
+        if size == levels[-1]:
             fallback = ~choice.any(dim=-1)
             best = adjusted.detach().flatten(2).argmax(dim=-1, keepdim=True)
-            forced = torch.arange(1369, device=logits.device) == best
+            forced = torch.arange(size * size, device=logits.device) == best
             choice = torch.where(fallback.unsqueeze(-1), forced, choice)
         # Include the forced action in log_prob, as in the released sampler.
         scores.append(z)
@@ -89,6 +92,10 @@ def _sample(logits, betas, temperature, uniforms):
     logp = -F.binary_cross_entropy_with_logits(z, torch.cat(actions, -1), reduction="none").sum(-1)
     first = z[:, 0]
     entropy = F.binary_cross_entropy_with_logits(first, first.sigmoid(), reduction="none").mean(-1)
+    # Only the final sampled actions expand to patch IDs. Each action contributes
+    # once to log probability and entropy regardless of its spatial coverage.
+    if levels[-1] != 37:
+        choice = F.interpolate(draw, size=37, mode="nearest").flatten(2).bool()
     return choice, fallback, logp, entropy
 
 
@@ -139,7 +146,19 @@ def _advantages(rewards):
     return (centered / std.clamp_min(0.01)[:, None]).clamp(-5, 5), std
 
 
-def step(model, opts, images, labels, valid, uniforms, weight, ctx, arm="e"):
+def _step_extractor(ext, optimizer, ce, valid, total, train_head=True):
+    """Global valid-image mean, clipping only the extractor trunk."""
+    (ce * valid).sum().backward()
+    trunk = [p for name, p in ext.named_parameters() if not name.startswith("head.")]
+    norm = _reduce(trunk, total, 1.0)
+    if train_head:
+        _reduce(ext.head.parameters(), total)
+    optimizer.step()
+    return norm
+
+
+def step(model, opts, images, labels, valid, uniforms, weight, ctx, arm="e", *,
+         levels=_LEVELS, entropy_coeff=0.2):
     """One eight-draw update. Return detached local valid-image sums on device."""
     opt_sel, opt_ext = opts
     ext = model.extractor
@@ -155,7 +174,8 @@ def step(model, opts, images, labels, valid, uniforms, weight, ctx, arm="e"):
     with torch.set_grad_enabled(train_sel), amp_autocast(ctx.device):
         prefix, logits = model.select_with_grad(images)
     prefix = prefix.detach()
-    keep, fallback, logp, entropy = _sample(logits, model.selector.betas, model.temperature, uniforms)
+    keep, fallback, logp, entropy = _sample(logits, model.selector.betas, model.temperature, uniforms,
+                                           levels=levels)
     ids, real, capacities, total = _pack(keep, valid, ctx)
 
     def forward(draw):
@@ -170,12 +190,7 @@ def step(model, opts, images, labels, valid, uniforms, weight, ctx, arm="e"):
         cls, first_ce = forward(0)
     ext_norm = 0.0
     if train_ext:
-        (first_ce * valid).sum().backward()
-        trunk = [p for name, p in ext.named_parameters() if not name.startswith("head.")]
-        ext_norm = _reduce(trunk, total, 1.0)
-        if train_head:
-            _reduce(ext.head.parameters(), total)
-        opt_ext.step()
+        ext_norm = _step_extractor(ext, opt_ext, first_ce, valid, total, train_head)
 
     # Keep the first CE and CLS. Use the current FP32 head for all gates,
     # including after an update in D/E. Measure all eight rewards in every arm.
@@ -195,9 +210,11 @@ def step(model, opts, images, labels, valid, uniforms, weight, ctx, arm="e"):
 
     sel_norm = 0.0
     if train_sel:
-        objective = -(logp * advantage).mean(1) - 0.2 * entropy
+        objective = -(logp * advantage).mean(1) - entropy_coeff * entropy
         (objective * valid).sum().backward()
-        sel_norm = _reduce(model.selector.parameters(), total, 0.5)
+        # Inactive betas retain grad=None, so AdamW skips decay and moments too.
+        inactive = set(tuple(model.selector.betas)[len(levels) - 1:])
+        sel_norm = _reduce((p for p in model.selector.parameters() if p not in inactive), total, 0.5)
         opt_sel.step()
 
     with torch.no_grad():
