@@ -128,10 +128,14 @@ def test_receipts_and_real_profile_bytes_with_optional_repeat(tmp_path):
     row, = result["runs"]
     assert row["profile_url"] == art.url and row["recorded_steps"] == 5
     assert row["profile_source"] == "download" and row["history_steps"] == 5
+    assert row["trace_status"] == "unknown"
+    _put(out / "launch.log", b"Hit maximum event limit of 1000000, truncating trace parsing to avoid OOM.\n")
     assert result["sha256_matches"] == dict(results=1, profile_files=6, chart_files=3)
     assert "private" not in json.dumps(result)
     cached = audit.audit(tmp_path, api, previous=result)
     assert cached["ok"] and cached["runs"][0]["profile_source"] == "verified_cache"
+    assert cached["partial_traces"] == [run.name]
+    assert cached["runs"][0]["trace_status"] == "partial"
     assert art.download.call_count == 1 and art.verify.call_count == 2 and api.run.call_count == 2
     _put(out / "profile" / PLANE, b"bad profile")
     assert not audit.audit(tmp_path, api, previous=cached)["ok"]

@@ -1,7 +1,10 @@
+import hashlib
+import json
+
 import numpy as np
 import pytest
 
-from tools.imagenet_observations41 import Samples, effects, summary
+from tools.imagenet_observations41 import Samples, effects, register_diagnostics, summary
 
 
 def test_monitor_clips_intervals_by_rank_zero_clock_and_keeps_all_chips():
@@ -23,3 +26,15 @@ def test_balanced_grid_variance_shares():
     assert effects(np.ones((3, 2))) is None
     with pytest.raises(ValueError):
         effects([[1, 0]])
+
+
+def test_public_inventory_keeps_base_figures_and_omits_stale_diagnostics(tmp_path):
+    inventory = tmp_path / "figures.json"
+    inventory.write_text(json.dumps(dict(panels=["base"], diagnostics=["stale"])))
+    (tmp_path / "decision.png").write_bytes(b"decision")
+    register_diagnostics(tmp_path, {"decision.png": "Decision"})
+    assert json.loads(inventory.read_bytes()) == dict(
+        panels=["base"], diagnostics=[dict(path="decision.png", alt="Decision",
+                                           sha256=hashlib.sha256(b"decision").hexdigest())])
+    register_diagnostics(tmp_path, {})
+    assert json.loads(inventory.read_bytes())["diagnostics"] == []

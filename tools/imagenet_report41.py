@@ -17,6 +17,7 @@ from matplotlib.ticker import MaxNLocator, StrMethodFormatter
 import numpy as np
 
 from tools.imagenet_schedule import workload
+from tools.imagenet_trace41 import parser_warnings
 from tools import imagenet_sweep41 as sweep
 
 
@@ -153,6 +154,8 @@ def _trials(root):
         if row["mode"] == "profile" and row["status"] == "ok" and not (
                 row["profile_complete"] and row["images"] == 20 * row["batch"] and row["warmup"] == 3):
             row["status"], row["safe"] = "partial_profile", False
+        if row["mode"] == "profile":
+            row["trace_limit_warnings"] = parser_warnings(root, directory)
         row["_dir"] = directory
         trials.append(row)
     if not trials:
@@ -541,8 +544,11 @@ def _profile_page(data):
             x = row.get("xprof", {})
             metrics = [fmt(x.get(key)) for key in ("perf/mean_step_ms", "xprof/peak_hbm_gib",
                        "xprof/duty_cycle_pct", "xprof/hbm_bw_gibs", "xprof/roofline_efficiency_pct")]
-            bottom.append([name, *metrics, fmt(row.get("rank_imbalance_pct")),
-                           "Complete" if row.get("profile_complete") and row.get("status") == "ok" else "Partial" if row else "—"])
+            trace = "Partial" if row else "—"
+            if row.get("profile_complete") and row.get("status") == "ok":
+                warnings = row.get("trace_limit_warnings")
+                trace = "Unknown" if warnings is None else "Partial" if warnings else "Complete"
+            bottom.append([name, *metrics, fmt(row.get("rank_imbalance_pct")), trace])
     p.section(138, "All-rank allocation peaks", "GiB per chip    ·    Headroom is the minimum across the four chips")
     p.table(169, [45, 239, 310, 390, 470, 550, 630, 860, 973, 1105],
             ["Phase", "Setting", "Batch", "Rank 0", "Rank 1", "Rank 2", "Rank 3", "Capacity (GiB)", "Free (%)", "Source"], top, 25)
@@ -550,7 +556,7 @@ def _profile_page(data):
     p.section(432, "Rank-zero XProf", "Step timing and allocator peak refer to the dedicated trace")
     p.table(461, [45, 273, 423, 542, 688, 830, 966, 1105],
             ["Phase", "Step (ms)", "Peak (GiB)", "Duty (%)", "HBM (GiB/s)", "Roofline (%)", "Skew (%)", "Trace"], bottom, 25)
-    p.text(36, 692, "Skew measures the slowest synchronized rank above the mean across ranks. Profiling adds work on rank 0.", 11, MUTED)
+    p.text(36, 692, "Partial traces hit the one-million-event limit or lack steps. Rank-zero teardown increases skew. Rate estimates use separate jobs.", 11, MUTED)
     p.text(36, 716, "HBM bandwidth and roofline efficiency describe data movement and compute. Neither measures occupied capacity.", 11, MUTED)
     return p
 
@@ -619,9 +625,9 @@ def _forecast_page(data):
                 row.append(fmt(value))
         forecasts.append(row)
     p.table(427, [45, 313, 434, 559, 820, 960, 1106],
-            ["Phase", "Fresh images", "Ref (h)", "Selected (h)", "Remaining images", "Ref (h)", "Selected (h)"],
+            ["Phase", "Fresh images", "Ref (h)", "Selected (h)", "Remaining images", "Ref (h)", "What-if (h)"],
             forecasts, 28)
-    p.text(36, 605, "Continuation holds the PR40 valid-image ledger fixed. Changed batches can alter optimizer steps. GRPO rates are pilots near initialization.", 11, MUTED)
+    p.text(36, 605, "Only the reference supports resume. The what-if column applies selected speeds to remaining images. GRPO rates use initial weights.", 11, MUTED)
     p.section(645, "Costs outside the projection", f"{data['retries']} repeated trial names   ·   {sum(data['status'].values())} trials in the inventory")
     if h:
         notes = []

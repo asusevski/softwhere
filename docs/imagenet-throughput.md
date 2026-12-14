@@ -90,3 +90,11 @@ uv run --no-sync python -m tools.imagenet_budget41 "$STUDY41_ROOT/report/report4
 ```
 
 The projection keeps the same valid-image exposure at the two grid transitions, including masked boundary batches. It holds checkpoint frequency fixed by valid-image exposure and charges the mean observed dense save time for each event. Each validation uses the observed initialization duration. Each phase adds the median setup and warmup time for its selected arm as a cold-start allowance. The extra 15% is a planning assumption. Changing GRPO keep rates, recompilation, checkpoint size and storage delays could exceed that allowance. Cost estimates exclude storage, tax, negotiated pricing and any idle time. A changed batch requires a fresh schedule and research validation.
+
+### Checking the public report
+
+`make report-imagenet` writes the report, charts and a checksum inventory to `$STUDY41_ROOT/report`. Run it from the reporting revision with the original measurements. The verifier checks the runs it finds. Before publishing, reconcile the full attempt ledger, including compiler failures without results, against the expected matrix. Match each linked run ID, result hash, profile manifest and chart to the verified W&B readback. The report only establishes an optimizer decision when all six screens and two independent confirmations pass their consistency checks.
+
+Keep the per-profile `launch.log` on the measurement host. For a private analysis copy, preserve a `profile-warnings.json` mapping from each trial directory name to its count of one-million-event parser warnings (field `count`) and log SHA-256. The report labels missing warning evidence unknown. A verified artifact can still have a partial trace. Profile skew includes rank-zero export and teardown.
+
+The transport variant rounds normalized images to BF16 before widening them on device. Both paths use the parent's BF16 autocast for the neural forwards and FP32 for selector probability calculations, loss inputs and AdamW state. A faster pilot does not establish numerical equivalence after rounding. Keep PR #40 recovery on the original batch and precision. A change in batch needs a fresh full-run schedule.

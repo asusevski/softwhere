@@ -381,3 +381,14 @@ def test_standalone_probe_smoke_is_diagnostic_only(tmp_path):
     _write(path, dict(receipt, scope="all"))
     row, = report.analyze(tmp_path)["trials"]
     assert row["status"] == "missing_peak" and not row["safe"]
+
+
+def test_profile_parser_limits_remain_visible_even_with_complete_artifact(tmp_path):
+    folder, _ = _trial(tmp_path, "profile-dense-A", "profile", 100, arm="A", images=320)
+    assert report.parser_warnings(tmp_path, folder) is None
+    _write(tmp_path/"profile-warnings.json", {folder.name: {"count": 1}})
+    assert report._trials(tmp_path)[0]["trace_limit_warnings"] == 1
+    (folder/"launch.log").write_bytes(b"other output\n")
+    assert report.parser_warnings(tmp_path, folder) == 0
+    (folder/"launch.log").write_bytes(b"Hit maximum event limit of 1000000, truncating trace parsing\n")
+    assert report.parser_warnings(tmp_path, folder) == 1

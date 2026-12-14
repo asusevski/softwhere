@@ -16,6 +16,8 @@ from pathlib import Path
 import re
 import tempfile
 
+from tools.imagenet_trace41 import parser_warnings
+
 
 _CONFIG = ("name", "mode", "phase", "variant", "features", "seed", "warmup", "images",
            "batch", "pair", "arm", "lr", "weight_decay")
@@ -401,6 +403,12 @@ def audit(root, api, *, project=None, sweep_id=None, previous=None):
         except Exception:
             row["issues"].append(row["stage"])
         row.pop("stage")
+        if row.get("profile_url"):
+            row["trace_limit_warnings"] = parser_warnings(root, folder)
+            if row["trace_limit_warnings"]:
+                row["partial_trace"] = True
+            row["trace_status"] = ("partial" if row["partial_trace"] else
+                                   "unknown" if row["trace_limit_warnings"] is None else "complete")
         if rid := row.get("run_id"):
             if rid in seen:
                 for duplicate in (row, seen[rid]):

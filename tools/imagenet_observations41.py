@@ -1,6 +1,7 @@
 """Join terminal telemetry to synchronized measurements and plot dense pilot outcomes."""
 
 import argparse
+import hashlib
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -137,6 +138,7 @@ def monitor_plot(root, output, trials):
     if axes[0].get_legend_handles_labels()[1]:
         axes[0].legend(loc="upper right", frameon=False, ncol=4, fontsize=9)
     fig.savefig(output/"hbm-timeline.png", dpi=140)
+    return True
 
 
 def effects(matrix):
@@ -201,6 +203,92 @@ def optimizer_plot(root, output):
     if set(verify) != {"H3", sweep["challenger"]}:
         raise ValueError("Confirmation pair does not match the selected challenger")
     fig.savefig(output/"optimizer.png", dpi=140)
+    return True
+
+
+def decision_plot(root, output, report):
+    forecast = report.get("forecast", {})
+    if not all(forecast.get(k, {}).get("reference_hours") for k in ("fresh", "continue")):
+        return
+    if not forecast["fresh"]["selected_hours"]:
+        return
+    fig, axes = panel("Compute trade-offs and independent validation",
+                      "Batch 40 missed the memory gate. Batch 48 was skipped. GRPO curves overlap. Time estimates use paired phase rates.",
+                      "Training time excludes validation, startup and saves. Tuning and confirmation use disjoint holdouts. The official validation set remains reserved.")
+    ax = axes[0]
+    ax.set_title("Busiest chip   ·   peak HBM (%)", loc="left", color=INK, weight="bold", pad=11)
+    for phase, label, color in zip(PHASES, LABELS, PALETTE):
+        screen = sorted((r["batch"], 100 - r["headroom_pct"]) for r in report["trials"]
+                        if r["name"].startswith("batch-"+phase+"-") and r["peak_reliable"]
+                        and r["status"] in {"ok", "headroom"})
+        if screen:
+            x, y = zip(*screen)
+            ax.plot(x, y, marker="o", label=label, color=color, lw=1.7, alpha=.85)
+    ax.axhspan(90, 100, color="#fae6dc", alpha=.7)
+    ax.axhline(90, ls="--", lw=1, color=RUST)
+    ax.set_xticks([16, 24, 32, 40, 48])
+    ax.set_xlabel("Images per chip", color=GRAY)
+    ax.set_ylim(30, 103)
+    ax.legend(ncol=2, frameon=False, fontsize=9, loc="lower right")
+    ax = axes[1]
+    ax.set_title("Compute hours   ·   15 dense and 20 GRPO epochs", loc="left", color=INK, weight="bold", pad=11)
+    records = [forecast["fresh"]["reference"], forecast["continue"]["reference"], forecast["fresh"]["selected"]]
+    x = np.arange(3)
+    bottom = np.zeros(3)
+    for p, label, color in zip(PHASES, LABELS, PALETTE):
+        y = np.array([r[p] for r in records])
+        ax.bar(x, y, bottom=bottom, color=color, width=.65)
+        for i in x:
+            ax.text(i, bottom[i]+y[i]/2, f"{y[i]:.1f}", color="white", va="center", ha="center", fontsize=10)
+        bottom += y
+    for i in x:
+        ax.text(i, bottom[i]+3, f"{bottom[i]:.1f} h", color=INK, ha="center", weight="bold")
+    ax.set_xticks(x, ["Fresh reference", "Resume reference", "Fresh selected"])
+    ax.set_ylim(0, max(bottom)*1.18)
+    ax = axes[2]
+    ax.set_title("Speed gain   ·   paired 95% intervals (%)", loc="left", color=INK, weight="bold", pad=11)
+    for i, phase in enumerate(PHASES):
+        c = report["comparisons"][phase]
+        lo, y, hi = [100*(c[k]-1) for k in ("low", "ratio", "high")]
+        ax.plot([lo, hi], [i, i], color=PALETTE[i], lw=3)
+        ax.scatter(y, i, s=60, color=PALETTE[i])
+        ax.text(hi+1, i, f"+{y:.1f}%", color=INK, va="center")
+    ax.axvline(5, color=RUST, ls="--")
+    ax.set_xlim(0, max(c["high"]-1 for c in report["comparisons"].values())*100+10)
+    ax.set_yticks(range(4), LABELS)
+    ax.set_ylim(3.55, -.55)
+    ax = axes[3]
+    ax.set_title("Independent confirmation   ·   top-1 difference (pp)", loc="left", color=INK, weight="bold", pad=11)
+    opt = report["optimizer"]
+    if "top1_pp" in opt:
+        c = opt["top1_pp"]
+        lo, y, hi = [c[k] for k in ("low", "delta", "high")]
+        ax.set_yticks([])
+        ax.set_ylim(0, 1)
+        ax.set_xlim(min(-.6, lo)-.4, max(.1, hi)+.4)
+        ax.axvline(0, color=GRAY, lw=1)
+        ax.axvline(-.5, color=RUST, ls="--")
+        ax.plot([lo, hi], [.45, .45], color=TEAL, lw=3)
+        ax.scatter(y, .45, color=TEAL, s=85)
+        ax.text(.5, .82, f"{opt['challenger']} minus H3    {y:+.2f} pp    [{lo:+.2f}, {hi:+.2f}]",
+                transform=ax.transAxes, ha="center", color=INK, fontsize=12, weight="bold")
+        ax.text(-.5, .1, "−0.50 pp gate", color=RUST, ha="center")
+    else:
+        ax.axis("off")
+        ax.text(.5, .5, "Independent confirmation pending", ha="center", color=GRAY)
+    fig.savefig(output/"decision.png", dpi=140)
+    return True
+
+
+def register_diagnostics(output, captions):
+    """Only register figures actually rendered during this invocation."""
+    manifest = output / "figures.json"
+    data = json.loads(manifest.read_bytes())
+    data["diagnostics"] = [
+        dict(path=name, alt=caption, sha256=hashlib.sha256((output/name).read_bytes()).hexdigest())
+        for name, caption in captions.items()
+    ]
+    manifest.write_text(json.dumps(data, indent=2, allow_nan=False)+"\n")
 
 
 def main():
@@ -218,8 +306,15 @@ def main():
         if len(matches) != 1:
             raise ValueError("Cannot uniquely identify a completed measurement")
         rows.append(matches[0])
-    monitor_plot(args.root, output, rows)
-    optimizer_plot(args.root, output)
+    captions = {}
+    if monitor_plot(args.root, output, rows):
+        captions["utilization.png"] = "Per-chip HBM, TensorCore activity, duty and imbalance"
+        captions["hbm-timeline.png"] = "Sampled HBM timelines for matched windows"
+    if optimizer_plot(args.root, output):
+        captions["optimizer.png"] = "Learning rate, decay, cross-entropy and accuracy by screening run"
+    if decision_plot(args.root, output, report):
+        captions["decision.png"] = "Peak HBM, projected time and paired intervals"
+    register_diagnostics(output, captions)
 
 
 if __name__ == "__main__":
