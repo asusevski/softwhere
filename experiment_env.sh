@@ -254,6 +254,7 @@ softwhere_init() {
   local experiment_name="${1:?experiment name required}"
 
   softwhere_config
+  export SOFTWHERE_LAUNCHER="${0##*/}"
   start_log "$experiment_name"
 
   # Group all sub-runs invoked inside one run_exp*.sh script under a single W&B group.

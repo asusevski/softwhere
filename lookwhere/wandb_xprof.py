@@ -26,8 +26,11 @@ import importlib.metadata
 import json
 import math
 import os
+import re
+import shlex
 import socket
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -180,6 +183,52 @@ def resolve_wandb_mode(explicit_mode: str | None = None) -> str:
     return "offline"
 
 
+def _launch_metadata() -> dict[str, str]:
+    """Describe the outer launcher and the worker without collecting raw argv or env."""
+    script = Path(sys.argv[0]).name if sys.argv else ""
+    # Workers can run from an output directory or be invoked with an absolute path.
+    worker = next((f"{folder}/{script}" for folder in ("lookwhere", "tools", "tpu")
+                   if script.endswith(".py") and (_REPO_ROOT / folder / script).is_file()), None)
+    args = []
+    # Only expose known numeric controls and enumerated modes. Paths, free text,
+    # positional values and unknown options may contain credentials or private data.
+    numeric = {"--seed", "--batch-size", "--steps", "--epochs", "--num-tokens",
+               "--n-images", "--nms-dist", "--lambda-cls", "--lambda-map", "--lambda-pat"}
+    for index, token in enumerate(sys.argv[1:], 1):
+        if token == "--":
+            break
+        key, equals, value = token.partition("=")
+        if not equals and index + 1 < len(sys.argv):
+            value = sys.argv[index + 1]
+        if ((key in numeric and re.fullmatch(r"-?\d+(?:\.\d+)?", value))
+                or (key == "--mode" and value in {"smoke", "profile", "train"})
+                or (key == "--recipe" and value in {"reference", "h5-b128"})):
+            args.extend((key, value))
+
+    meta = {}
+    if worker:
+        meta["script_command"] = shlex.join(["python", worker, *args])
+    target = os.getenv("SOFTWHERE_MAKE_TARGET", "")
+    launcher = os.getenv("SOFTWHERE_LAUNCHER", "")
+    if re.fullmatch(
+        r"exp[1-7]|cuda-micro|benchmark|sweep-imagenet|imagenet-h5-(?:smoke|profile|train)"
+        r"|benchmark-imagenet(?:-smoke|-batch|-sync|-prefetch|-compile|-profile)?", target
+    ):
+        meta["launch_command"] = f"make {target}"
+    elif (re.fullmatch(r"tpu/run_[a-z0-9_]+_study\.sh|run_exp[1-7]_[a-z0-9_]+\.sh", launcher)
+          and (_REPO_ROOT / launcher).is_file()):
+        command = ["./" + launcher]
+        mode = os.getenv("SOFTWHERE_LAUNCH_MODE")
+        if launcher == "tpu/run_imagenet_study.sh" and mode in {"smoke", "profile", "train"}:
+            command.append(mode)
+        meta["launch_command"] = shlex.join(command)
+    elif worker and os.getenv("SOFTWHERE_DISTRIBUTED_LAUNCH") == "1":
+        meta["launch_command"] = shlex.join(["./tpu/run_tpu_dist.sh", worker, *args])
+    elif worker:
+        meta["launch_command"] = meta["script_command"]
+    return meta
+
+
 def collect_runtime_metadata(
     device: torch.device | str,
     extra: dict[str, Any] | None = None,
@@ -204,6 +253,7 @@ def collect_runtime_metadata(
             pass
     if extra:
         meta.update(extra)
+    meta.update(_launch_metadata())
     return meta
 
 
@@ -298,6 +348,9 @@ def init_wandb_run(
         settings=wandb_settings,
     )
     if is_wandb_active(run):
+        for key in ("launch_command", "script_command"):
+            if key in run_config:
+                run.summary[key] = run_config[key]
         run.define_metric("train/step")
         run.define_metric("train/*", step_metric="train/step")
         run.define_metric("perf/step_ms", step_metric="train/step")

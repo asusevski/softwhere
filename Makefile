@@ -7,6 +7,9 @@ ZONE ?= europe-west4-a
 
 export PY
 
+# Resolve the recipe name at execution time, including for individual study targets.
+export SOFTWHERE_MAKE_TARGET = $@
+
 .PHONY: help prepare prepare-tpu prepare-cuda prepare-cpu verify-tpu \
         tpu-top tpu-top-window tpu-tmux xprof xprof-remote wandb-login wandb-sync test \
         benchmark all coverage e2e exp1 exp2 exp3 exp4 exp5 exp6 exp7

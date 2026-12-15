@@ -40,6 +40,7 @@ case "${1:-}" in
     *) echo 'Usage: tpu/run_imagenet_study.sh smoke|profile|train' >&2; exit 2 ;;
 esac
 [[ $# == 1 ]]
+export SOFTWHERE_LAUNCH_MODE="$mode"
 : "${IMAGENET_PACK:?Set IMAGENET_PACK to the verified private pack}"
 : "${DINO_WEIGHTS:?Set DINO_WEIGHTS to the pretrained model.safetensors}"
 : "${WANDB_GROUP:?Select a unique group for this fit}"

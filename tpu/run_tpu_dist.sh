@@ -29,4 +29,5 @@ eval "$ENV_EXPORTS"
 
 WORLD_SIZE="${WORLD_SIZE:-1}"
 echo "==> Launching torchrun --nproc_per_node=$WORLD_SIZE $*"
+export SOFTWHERE_DISTRIBUTED_LAUNCH=1
 exec "$TORCHRUN" --nproc_per_node="$WORLD_SIZE" "$@"

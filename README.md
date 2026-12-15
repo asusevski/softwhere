@@ -366,6 +366,22 @@ Every SoftWhere experiment (`exp1`–`exp7`, `lookwhere/distill_decompose.py`,
 logs full results and **TPU/GPU XProf performance telemetry** to Weights &
 Biases via `lookwhere/wandb_xprof.py`.
 
+### Finding the launch command
+
+For new runs logged through `lookwhere/wandb_xprof.py`, look in the W&B
+run **Config** or **Summary** for `launch_command` and `script_command`.
+For example, an ImageNet training run shows `./tpu/run_imagenet_study.sh train`
+and `python lookwhere/imagenet_train.py`. The first field identifies the Make
+recipe or shell launcher. The second identifies the Python worker, which can
+differ across runs in the same study.
+
+These are normalized commands, not a shell history. Only selected numeric
+controls, modes and recipes are included. Resolve private inputs, environment
+settings and other arguments from the study protocol before rerunning.
+ImageNet workers keep their existing argument privacy settings. Unrecognized
+wrappers fall back to the distributed or Python command when available.
+Standalone Open-TokenLearner logging and historical runs are unchanged.
+
 ### 1. Log In Once (Persists Across Spot Preemptions)
 
 ```bash

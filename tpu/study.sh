@@ -3,6 +3,9 @@
 set -euo pipefail
 set -o noclobber
 
+# Record the outer study before torchrun replaces the shell entry point.
+export SOFTWHERE_LAUNCHER="tpu/${0##*/}"
+
 # flock covers other studies. A standalone torchrun can start between trials.
 study_check_idle() {
   local process rc

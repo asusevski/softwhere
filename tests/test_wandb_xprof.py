@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -238,6 +240,40 @@ def test_resolve_wandb_mode_env_and_fallback(monkeypatch, tmp_path):
     assert wandb_xprof.resolve_wandb_mode() == "disabled"
 
 
+def test_study_make_target_reaches_worker(monkeypatch):
+    # A study can add targets in a second makefile. Stub out the actual TPU job.
+    recipe = 'imagenet-h5-train:\n\t@printf "%s" "$$SOFTWHERE_MAKE_TARGET"\n'
+    target = subprocess.run(
+        ["make", "--no-print-directory", "-f", "Makefile", "-f", "-", "imagenet-h5-train"],
+        cwd=Path(__file__).resolve().parents[1], input=recipe, text=True, capture_output=True, check=True,
+    ).stdout
+    monkeypatch.setenv("SOFTWHERE_MAKE_TARGET", target)
+    monkeypatch.setenv("SOFTWHERE_LAUNCHER", "tpu/run_imagenet_study.sh")
+    monkeypatch.setattr(sys, "argv", ["lookwhere/imagenet_train.py"])
+    assert wandb_xprof._launch_metadata()["launch_command"] == "make imagenet-h5-train"
+
+
+def test_launch_metadata(monkeypatch):
+    for var in ("SOFTWHERE_LAUNCHER", "SOFTWHERE_MAKE_TARGET", "SOFTWHERE_DISTRIBUTED_LAUNCH"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(sys, "argv", [
+        "/private/checkout/lookwhere/mini_end_to_end.py", "--seed=43", "--batch-size", "8",
+        "--output", "/private/results", "--api-key=secret", "--token", "12345",
+        "--steps=private", "--", "--seed", "99",
+    ])
+    worker = "lookwhere/mini_end_to_end.py --seed 43 --batch-size 8"
+    assert wandb_xprof._launch_metadata() == {
+        "launch_command": "python " + worker, "script_command": "python " + worker,
+    }
+    monkeypatch.setenv("SOFTWHERE_DISTRIBUTED_LAUNCH", "1")
+    monkeypatch.setenv("SOFTWHERE_LAUNCHER", "tpu/run_grpo_study.sh --token=secret")
+    assert wandb_xprof._launch_metadata()["launch_command"] == "./tpu/run_tpu_dist.sh " + worker
+    monkeypatch.setenv("SOFTWHERE_LAUNCHER", "run_exp6_mini_e2e_cls.sh")
+    assert wandb_xprof._launch_metadata()["launch_command"] == "./run_exp6_mini_e2e_cls.sh"
+    monkeypatch.setenv("SOFTWHERE_MAKE_TARGET", "exp6")
+    assert wandb_xprof._launch_metadata()["launch_command"] == "make exp6"
+
+
 def test_init_wandb_run_disabled_and_non_main():
     with wandb_xprof.init_wandb_run(
         name="noop", job_type="test", device="cpu", enabled=False
@@ -317,6 +353,12 @@ def test_xprof_capture_and_experiment_charts_offline_wandb(monkeypatch, tmp_path
     monkeypatch.setenv("WANDB_DIR", str(tmp_path / "wandb"))
     monkeypatch.setenv("WANDB_LOG_ARTIFACT", "0")
 
+    # ImageNet masks sys.argv before calling W&B, even on a distributed worker.
+    monkeypatch.setattr(sys, "argv", ["lookwhere/imagenet_train.py"])
+    monkeypatch.delenv("SOFTWHERE_MAKE_TARGET", raising=False)
+    monkeypatch.setenv("SOFTWHERE_LAUNCHER", "tpu/run_imagenet_study.sh")
+    monkeypatch.setenv("SOFTWHERE_LAUNCH_MODE", "train")
+    monkeypatch.setenv("SOFTWHERE_DISTRIBUTED_LAUNCH", "1")
     profile_dir = tmp_path / "xprof_run"
     tracker = wandb_xprof.StepPerfTracker(device="cpu", warmup_steps=1, sync_every=2)
     linear = torch.nn.Linear(32, 32)
@@ -330,6 +372,9 @@ def test_xprof_capture_and_experiment_charts_offline_wandb(monkeypatch, tmp_path
         mode="offline",
     ) as run:
         assert wandb_xprof.is_wandb_active(run)
+        for fields in (run.config, run.summary):
+            assert fields["launch_command"] == "./tpu/run_imagenet_study.sh train"
+            assert fields["script_command"] == "python lookwhere/imagenet_train.py"
         with wandb_xprof.XProfCapture(
             device="cpu",
             run_name="unit-offline",
